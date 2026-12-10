@@ -21,7 +21,7 @@ const WHITE: &str = "#FFF7EDFF";
 const AMBER: &str = "#F59E0BFF";
 const GOLD: &str = "#FCD34DFF";
 const EMERALD: &str = "#10B981FF";
-const TRACK: &str = "#111827FF";
+const TRACK: &str = "#141418FF";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -43,7 +43,7 @@ pub struct Engine {
     last_rotate: Instant,
     show_countdown_text: bool,
     last_countdown_sec: Option<i64>,
-    last_wick_state: Option<(u32, String)>,
+    last_wick_state: Option<WickVisual>,
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
     celebrated_at: Option<DateTime<Utc>>,
@@ -235,12 +235,7 @@ impl Engine {
         {
             return self.step_word(1).await;
         }
-        let wick_state = rem.map(|r| {
-            (
-                wick_height(r, st.config.nudge_every_mins),
-                countdown_color(r, st.config.nudge_every_mins),
-            )
-        });
+        let wick_state = rem.map(|r| compute_wick(r, st.config.nudge_every_mins));
         if wick_state != self.last_wick_state {
             self.last_wick_state = wick_state;
             self.redraw().await?;
@@ -534,12 +529,7 @@ impl Engine {
             }
             BusybarMode::Ambient => {
                 let rem = self.remaining_secs(&st).filter(|&r| r > 0);
-                self.last_wick_state = rem.map(|r| {
-                    (
-                        wick_height(r, st.config.nudge_every_mins),
-                        countdown_color(r, st.config.nudge_every_mins),
-                    )
-                });
+                self.last_wick_state = rem.map(|r| compute_wick(r, st.config.nudge_every_mins));
 
                 if self.show_countdown_text
                     && let Some(r) = rem
@@ -618,9 +608,16 @@ impl Engine {
     }
 }
 
-/// Smooth Green → Yellow → Red gradient tuned for saturated RGB LED primaries as remaining time
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WickVisual {
+    full_h: u32,
+    fill_color: String,
+    tip_color: Option<String>,
+}
+
+/// Smooth Green → Yellow → Red RGB triplet tuned for saturated RGB LED primaries as remaining time
 /// drains from `100%` → `50%` → `0%`.
-pub fn countdown_color(remaining_secs: i64, every_mins: u16) -> String {
+fn countdown_rgb(remaining_secs: i64, every_mins: u16) -> [u8; 3] {
     let total = f32::from(every_mins.max(1)) * 60.0;
     let frac = (remaining_secs as f32 / total).clamp(0.0, 1.0);
     let lerp = |a: u8, b: u8, t: f32| -> u8 {
@@ -634,12 +631,19 @@ pub fn countdown_color(remaining_secs: i64, every_mins: u16) -> String {
     } else {
         (RED, YELLOW, frac * 2.0)
     };
-    format!(
-        "#{:02X}{:02X}{:02X}FF",
+    [
         lerp(from[0], to[0], t),
         lerp(from[1], to[1], t),
         lerp(from[2], to[2], t),
-    )
+    ]
+}
+
+fn rgba_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}FF")
+}
+
+pub fn countdown_color(remaining_secs: i64, every_mins: u16) -> String {
+    rgba_hex(countdown_rgb(remaining_secs, every_mins))
 }
 
 pub fn format_countdown(remaining_secs: i64) -> String {
@@ -651,24 +655,62 @@ pub fn format_countdown(remaining_secs: i64) -> String {
     }
 }
 
-fn wick_height(remaining_secs: i64, every_mins: u16) -> u32 {
-    let total = i64::from(every_mins.max(1)) * 60;
-    (((remaining_secs.clamp(0, total) as f32) / (total as f32) * 16.0).ceil() as u32).clamp(1, 16)
+fn compute_wick(remaining_secs: i64, every_mins: u16) -> WickVisual {
+    let total = f32::from(every_mins.max(1)) * 60.0;
+    let exact_h = ((remaining_secs as f32) / total).clamp(0.0, 1.0) * 16.0;
+    let rgb = countdown_rgb(remaining_secs, every_mins);
+    let full_h = (exact_h.floor() as u32).min(16);
+    let frac = exact_h - (full_h as f32);
+    // Gamma-curved sub-pixel brightness for the single transitioning LED above `full_h`
+    // (quantized in 1/8 steps so updates happen smoothly without spamming redraws every second).
+    let tip_color = if full_h < 16 {
+        let level = ((frac.powf(1.8) * 8.0).round() / 8.0).clamp(0.0, 1.0);
+        let min_visible = if full_h == 0 && remaining_secs > 0 {
+            0.25
+        } else {
+            0.0
+        };
+        let bright = level.max(min_visible);
+        if bright > 0.0 {
+            Some(rgba_hex([
+                (f32::from(rgb[0]) * bright).round() as u8,
+                (f32::from(rgb[1]) * bright).round() as u8,
+                (f32::from(rgb[2]) * bright).round() as u8,
+            ]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    WickVisual {
+        full_h,
+        fill_color: rgba_hex(rgb),
+        tip_color,
+    }
 }
 
 fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, every_mins: u16) {
-    let fill_h = wick_height(remaining_secs, every_mins);
-    let color = countdown_color(remaining_secs, every_mins);
-    els.push(rect("wick_bg", "front", 71, 0, 1, 16, TRACK));
-    els.push(rect(
-        "wick_fill",
-        "front",
-        71,
-        (16 - fill_h) as i32,
-        1,
-        fill_h,
-        &color,
-    ));
+    let w = compute_wick(remaining_secs, every_mins);
+    let tip_h = u32::from(w.tip_color.is_some());
+    let empty_h = 16u32.saturating_sub(w.full_h + tip_h);
+    if empty_h > 0 {
+        els.push(rect("wick_bg", "front", 71, 0, 1, empty_h, TRACK));
+    }
+    if let Some(tip) = &w.tip_color {
+        els.push(rect("wick_tip", "front", 71, empty_h as i32, 1, 1, tip));
+    }
+    if w.full_h > 0 {
+        els.push(rect(
+            "wick_fill",
+            "front",
+            71,
+            (16 - w.full_h) as i32,
+            1,
+            w.full_h,
+            &w.fill_color,
+        ));
+    }
 }
 
 fn sanitize_scroll_ascii(s: &str) -> String {
@@ -684,13 +726,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn countdown_gradient_and_labels() {
+    fn countdown_gradient_and_subpixel_wick() {
         assert_eq!(countdown_color(3600, 60), "#00E640FF");
         assert_eq!(countdown_color(1800, 60), "#FFD000FF");
         assert_eq!(countdown_color(0, 60), "#FF1800FF");
         assert_eq!(format_countdown(147), "02:27");
         assert_eq!(format_countdown(3720), "1h02");
-        assert_eq!(wick_height(900, 60), 4);
+        let mid = compute_wick(1012, 60); // 4.5 LEDs -> 4 full + 1 dimmed tip
+        assert_eq!(mid.full_h, 4);
+        assert!(mid.tip_color.is_some());
         assert_eq!(
             sanitize_scroll_ascii("don\u{2019}t \u{2014} wait\u{2026}"),
             "don't - wait..."
