@@ -7,14 +7,12 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 
-use crate::audio::ogg_opus_to_wav;
+use crate::audio::{ogg_opus_to_wav, synth_done_wav, synth_mad_wav, synth_nudge_wav};
 use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text};
-use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord, Language};
+use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
 use crate::render::{FrontView, LedRenderer, WickPixels};
 use crate::server::VocabDashClient;
 
-const NUDGE_CHIME: &str = "sounds/calendar_event_starts.snd";
-const DONE_CHIME: &str = "sounds/calendar_reminder_ends.snd";
 const STALL_AFTER: Duration = Duration::from_secs(120);
 const SNOOZE_MINS: u16 = 5;
 const MAX_SNOOZES: u8 = 3;
@@ -35,7 +33,6 @@ const RGB_GOLD: [u8; 3] = [252, 211, 77];
 const RGB_RED: [u8; 3] = [255, 24, 0];
 const RGB_DARK_RED: [u8; 3] = [69, 10, 10];
 const RGB_EMERALD: [u8; 3] = [16, 185, 129];
-const RGB_DARK_EMERALD: [u8; 3] = [20, 83, 45];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -255,7 +252,7 @@ impl Engine {
         self.redraw().await?;
 
         if entering_done {
-            let _ = self.bar.play_stock_audio(DONE_CHIME).await;
+            self.play_synth_chime("done").await;
         } else if entering_alarm {
             self.maybe_chime().await;
         }
@@ -468,7 +465,7 @@ impl Engine {
                 "max snoozes reached; refusing snooze"
             );
             if self.opts.nudge_sound {
-                let _ = self.bar.play_stock_audio(NUDGE_CHIME).await;
+                self.play_synth_chime("mad").await;
             }
             return Ok(());
         }
@@ -601,16 +598,12 @@ impl Engine {
         self.upload_live_front_png(&png).await
     }
 
-    async fn render_chrome_png_slot(
-        &mut self,
-        language: Language,
-        wick: Option<WickPixels>,
-    ) -> Result<&'static str> {
-        let key = format!("chrome-{language:?}-{wick:?}");
+    async fn render_chrome_png_slot(&mut self, wick: Option<WickPixels>) -> Result<&'static str> {
+        let key = format!("chrome2-{wick:?}");
         let png = if let Some(cached) = self.png_cache.get(&key) {
             cached.clone()
         } else {
-            let rendered = self.renderer.render_chrome_png(language, wick)?;
+            let rendered = self.renderer.render_chrome_png(wick)?;
             if self.png_cache.len() >= 256 {
                 self.png_cache.clear();
             }
@@ -647,11 +640,41 @@ impl Engine {
         }
     }
 
+    async fn play_synth_chime(&mut self, kind: &'static str) {
+        let rate = self.opts.audio_rate;
+        let name = format!("chime-{kind}-{rate}.wav");
+        let wav = if let Some(cached) = self.wav_cache.get(&name) {
+            cached.clone()
+        } else {
+            let synth = match kind {
+                "mad" => synth_mad_wav(rate),
+                "done" => synth_done_wav(rate),
+                _ => synth_nudge_wav(rate),
+            };
+            let Ok(bytes) = synth else { return };
+            if self.wav_cache.len() >= 128 {
+                self.wav_cache.clear();
+            }
+            self.wav_cache.insert(name.clone(), bytes.clone());
+            bytes
+        };
+        if self.bar.upload_asset(&name, &wav).await.is_ok()
+            && self.bar.play_audio(&name).await.is_err()
+        {
+            self.bar.invalidate_asset(&name);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if self.bar.upload_asset(&name, &wav).await.is_ok() {
+                let _ = self.bar.play_audio(&name).await;
+            }
+        }
+    }
+
     async fn maybe_chime(&mut self) {
         if !self.opts.nudge_sound || !self.is_nudging_alarm_active() {
             return;
         }
-        let interval = if self.is_stalled_mid_session() {
+        let stalled = self.is_stalled_mid_session();
+        let interval = if stalled {
             Duration::from_secs(5)
         } else {
             Duration::from_secs(6)
@@ -664,7 +687,8 @@ impl Engine {
             return;
         }
         self.last_nudge_chime = Some(now);
-        let _ = self.bar.play_stock_audio(NUDGE_CHIME).await;
+        self.play_synth_chime(if stalled { "mad" } else { "nudge" })
+            .await;
     }
 
     fn outside_active_hours(&self, st: &BusybarState) -> bool {
@@ -687,11 +711,11 @@ impl Engine {
             return Ok(());
         };
         let back = rect("back_blank", "back", 0, 0, 160, 80, BLACK);
-        let blank_overlay = scrolling_text("overlay_text", 36, 8, 66, " ", TRANSPARENT);
+        let blank_overlay = scrolling_text("overlay_text", 3, 8, 66, " ", TRANSPARENT);
 
         // Every mode renders into the exact same `["front", "overlay_text", "back_blank"]` layout
         // so `BusybarClient::draw` updates in place with zero `DELETE` and zero screen flash.
-        let (slot, overlay, led): (&'static str, _, Option<&str>) = if !st.config.enabled
+        let (slot, overlay, led): (&'static str, _, Option<String>) = if !st.config.enabled
             || self.outside_active_hours(&st)
         {
             let png = self
@@ -700,7 +724,7 @@ impl Engine {
             (
                 self.upload_live_front_png(&png).await?,
                 blank_overlay,
-                Some(BLACK),
+                Some(BLACK.to_string()),
             )
         } else {
             match self.effective_mode(&st) {
@@ -715,7 +739,7 @@ impl Engine {
                     (
                         self.upload_live_front_png(&png).await?,
                         blank_overlay,
-                        Some(led),
+                        Some(led.to_string()),
                     )
                 }
                 BusybarMode::Nudging => {
@@ -734,16 +758,18 @@ impl Engine {
                             RGB_DARK_RED,
                             fil,
                             format!("FINISH {}/{target}", st.nudge.done),
-                            led,
+                            led.to_string(),
                         )
                     } else {
+                        let accent = st.config.language.accent_rgb();
+                        let track = [accent[0] / 4, accent[1] / 4, accent[2] / 4];
                         (
                             RGB_BLACK,
                             RGB_WHITE,
-                            RGB_DARK_EMERALD,
-                            RGB_EMERALD,
+                            track,
+                            accent,
                             format!("{}/{target}", st.nudge.done),
-                            EMERALD,
+                            st.config.language.accent_rgba(),
                         )
                     };
                     let png = self.renderer.render_banner_png(
@@ -766,7 +792,7 @@ impl Engine {
                     (
                         self.upload_live_front_png(&png).await?,
                         blank_overlay,
-                        Some(EMERALD),
+                        Some(EMERALD.to_string()),
                     )
                 }
                 BusybarMode::Ambient => {
@@ -780,7 +806,6 @@ impl Engine {
                         && let Some(wp) = wick_px
                     {
                         let png = self.renderer.render_countdown_png(
-                            st.config.language,
                             &format_countdown(r),
                             wp.fill_rgb,
                             wp,
@@ -788,7 +813,7 @@ impl Engine {
                         (
                             self.upload_live_front_png(&png).await?,
                             blank_overlay,
-                            Some(BLACK),
+                            Some(BLACK.to_string()),
                         )
                     } else if let Some(word) = self.current_word().cloned() {
                         let clean_meaning = sanitize_scroll_ascii(&word.meaning);
@@ -797,19 +822,19 @@ impl Engine {
                             && clean_meaning.len() > 10
                         {
                             let accent = word.language.accent_rgba();
-                            let slot = self.render_chrome_png_slot(word.language, wick_px).await?;
+                            let slot = self.render_chrome_png_slot(wick_px).await?;
                             let overlay = scrolling_text(
                                 "overlay_text",
-                                36,
+                                3,
                                 8,
                                 if rem.is_some() { 66 } else { 68 },
                                 &clean_meaning,
                                 &accent,
                             );
-                            (slot, overlay, Some(BLACK))
+                            (slot, overlay, Some(BLACK.to_string()))
                         } else {
                             let slot = self.render_word_png_slot(&word, self.view, wick_px).await?;
-                            (slot, blank_overlay, Some(BLACK))
+                            (slot, blank_overlay, Some(BLACK.to_string()))
                         }
                     } else {
                         let png = self.renderer.render_front_png(
@@ -823,14 +848,14 @@ impl Engine {
                         (
                             self.upload_live_front_png(&png).await?,
                             blank_overlay,
-                            Some(BLACK),
+                            Some(BLACK.to_string()),
                         )
                     }
                 }
             }
         };
         self.bar
-            .draw(vec![image("front", slot), overlay, back], led)
+            .draw(vec![image("front", slot), overlay, back], led.as_deref())
             .await
     }
 }

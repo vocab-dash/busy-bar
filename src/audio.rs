@@ -81,7 +81,80 @@ pub fn ogg_opus_to_wav(ogg_bytes: &[u8], requested_rate: u32) -> Result<Vec<u8>>
     }
 
     let samples = resample_48k_to_i16(&pcm_48k, rate);
-    // Brief lead/tail silence lets the Class-D amp wake cleanly and prevents cutting off short words.
+    encode_mono_wav(&samples, rate)
+}
+
+/// Crisp two-note rising bell chime (`E5 → B5`) for due-review nudges.
+pub fn synth_nudge_wav(requested_rate: u32) -> Result<Vec<u8>> {
+    let rate = resolve_sample_rate(requested_rate);
+    let mut pcm = Vec::new();
+    append_bell_tone(&mut pcm, rate, 659.25, 130, 0.55, false); // E5
+    append_silence(&mut pcm, rate, 35);
+    append_bell_tone(&mut pcm, rate, 987.77, 260, 0.65, false); // B5
+    encode_mono_wav(&pcm, rate)
+}
+
+/// Urgent double-tap alert (`A5 → D6`, repeated) when stalled >2 min mid-review (`FINISH x/n`).
+pub fn synth_mad_wav(requested_rate: u32) -> Result<Vec<u8>> {
+    let rate = resolve_sample_rate(requested_rate);
+    let mut pcm = Vec::new();
+    for hit in 0..2 {
+        append_bell_tone(&mut pcm, rate, 880.0, 95, 0.72, true); // A5
+        append_silence(&mut pcm, rate, 25);
+        append_bell_tone(&mut pcm, rate, 1174.66, 125, 0.78, true); // D6
+        if hit == 0 {
+            append_silence(&mut pcm, rate, 85);
+        }
+    }
+    encode_mono_wav(&pcm, rate)
+}
+
+/// Upbeat rising arpeggio (`C5 → E5 → G5 → C6`) for review celebration (`DONE x/n`).
+pub fn synth_done_wav(requested_rate: u32) -> Result<Vec<u8>> {
+    let rate = resolve_sample_rate(requested_rate);
+    let mut pcm = Vec::new();
+    for (freq, ms) in [(523.25, 95u32), (659.25, 95), (783.99, 95), (1046.50, 260)] {
+        append_bell_tone(&mut pcm, rate, freq, ms, 0.58, false);
+        append_silence(&mut pcm, rate, 18);
+    }
+    encode_mono_wav(&pcm, rate)
+}
+
+fn append_silence(out: &mut Vec<i16>, rate: u32, ms: u32) {
+    let n = (rate as usize * ms as usize) / 1000;
+    out.resize(out.len() + n, 0);
+}
+
+fn append_bell_tone(out: &mut Vec<i16>, rate: u32, freq: f64, ms: u32, amp: f64, urgent: bool) {
+    let n = (rate as usize * ms as usize) / 1000;
+    let attack = ((rate as usize * 4) / 1000).max(1) as f64;
+    let decay_k = if urgent { 3.2 } else { 5.0 };
+    let tau = std::f64::consts::TAU;
+    for i in 0..n {
+        let t = i as f64 / f64::from(rate);
+        let frac = i as f64 / n.max(1) as f64;
+        let env = (i as f64 / attack).min(1.0) * (-decay_k * frac).exp();
+        let tail_fade = if frac > 0.88 {
+            ((1.0 - frac) / 0.12).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let wave = if urgent {
+            0.65 * (tau * freq * t).sin()
+                + 0.25 * (tau * freq * 2.0 * t).sin()
+                + 0.15 * (tau * freq * 3.0 * t).sin()
+        } else {
+            0.78 * (tau * freq * t).sin() + 0.22 * (tau * freq * 2.0 * t).sin()
+        };
+        let s = (wave * env * tail_fade * amp * f64::from(i16::MAX))
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.push(s);
+    }
+}
+
+fn encode_mono_wav(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
+    // Brief lead/tail silence lets the Class-D amp wake cleanly and prevents cutting off short clips.
     let lead_pad = (rate as usize * 20) / 1000;
     let tail_pad = (rate as usize * 80) / 1000;
     let spec = WavSpec {
@@ -96,7 +169,7 @@ pub fn ogg_opus_to_wav(ogg_bytes: &[u8], requested_rate: u32) -> Result<Vec<u8>>
         for _ in 0..lead_pad {
             writer.write_sample(0i16)?;
         }
-        for s in samples {
+        for &s in samples {
             writer.write_sample(s)?;
         }
         for _ in 0..tail_pad {

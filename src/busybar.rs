@@ -568,7 +568,7 @@ pub fn rect(id: &str, display: &str, x: i32, y: i32, w: u32, h: u32, color: &str
 pub fn scrolling_text(id: &str, x: i32, y: i32, width: u32, s: &str, color: &str) -> Value {
     json!({
         "id": id, "display": "front", "type": "text",
-        "x": x, "y": y, "align": "center", "width": width,
+        "x": x, "y": y, "align": "mid_left", "width": width,
         "text": s, "font": "global", "color": color, "scroll_rate": 900
     })
 }

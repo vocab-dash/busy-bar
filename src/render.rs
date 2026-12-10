@@ -261,7 +261,6 @@ impl LedRenderer {
             stamp_kana_marks(&mut sharp, &glyph_boxes, chosen);
         }
         let color = view.color_rgb(language);
-        let accent = language.accent_rgb();
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
 
         for (i, &cov) in sharp.iter().enumerate() {
@@ -272,9 +271,8 @@ impl LedRenderer {
                 rgb[off + 2] = (f32::from(color[2]) * cov).round() as u8;
             }
         }
-        paint_left_accent(&mut rgb, accent);
         if let Some(w) = wick {
-            paint_right_wick(&mut rgb, w);
+            paint_edge_wicks(&mut rgb, w);
         }
         encode_rgb_png(&rgb)
     }
@@ -283,14 +281,12 @@ impl LedRenderer {
     /// switching between Word and Countdown updates the same `"front"` element with zero flash.
     pub fn render_countdown_png(
         &self,
-        language: Language,
         label: &str,
         color: [u8; 3],
         wick: WickPixels,
     ) -> Result<Vec<u8>> {
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
-        paint_left_accent(&mut rgb, language.accent_rgb());
-        paint_right_wick(&mut rgb, wick);
+        paint_edge_wicks(&mut rgb, wick);
 
         // Crisp 5×9 LED pixel digits centered in usable x = 2..70, y = 3..12.
         let glyph_w = |ch: char| -> i32 { if ch == ':' { 2 } else { 5 } };
@@ -317,17 +313,12 @@ impl LedRenderer {
         encode_rgb_png(&rgb)
     }
 
-    /// Renders just the black background, 1 px left accent stripe, and optional 1 px right wick so
+    /// Renders just the black background and optional matching left+right 1 px countdown bars so
     /// native scrolling text overlays share the exact same `"front"` PNG element as static views.
-    pub fn render_chrome_png(
-        &self,
-        language: Language,
-        wick: Option<WickPixels>,
-    ) -> Result<Vec<u8>> {
+    pub fn render_chrome_png(&self, wick: Option<WickPixels>) -> Result<Vec<u8>> {
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
-        paint_left_accent(&mut rgb, language.accent_rgb());
         if let Some(w) = wick {
-            paint_right_wick(&mut rgb, w);
+            paint_edge_wicks(&mut rgb, w);
         }
         encode_rgb_png(&rgb)
     }
@@ -447,27 +438,14 @@ impl LedRenderer {
     }
 }
 
-fn paint_left_accent(rgb: &mut [u8], accent: [u8; 3]) {
-    for y in 0..FRONT_H {
-        let factor = if y == 0 || y + 1 == FRONT_H {
-            0.55
-        } else {
-            1.0
-        };
-        let off = y * FRONT_W * 3;
-        rgb[off] = (f32::from(accent[0]) * factor).round() as u8;
-        rgb[off + 1] = (f32::from(accent[1]) * factor).round() as u8;
-        rgb[off + 2] = (f32::from(accent[2]) * factor).round() as u8;
-    }
-}
-
-fn paint_right_wick(rgb: &mut [u8], w: WickPixels) {
+/// Paints matching 1 px draining countdown bars along both the left (`x = 0`) and right
+/// (`x = 71`) edges of the 72×16 front display.
+fn paint_edge_wicks(rgb: &mut [u8], w: WickPixels) {
     const TRACK: [u8; 3] = [20, 20, 24]; // #141418
     let tip_h = usize::from(w.tip_rgb.is_some());
     let full_h = (w.full_h as usize).min(FRONT_H);
     let empty_h = FRONT_H.saturating_sub(full_h + tip_h);
     for y in 0..FRONT_H {
-        let off = (y * FRONT_W + (FRONT_W - 1)) * 3;
         let px = if y < empty_h {
             TRACK
         } else if y == empty_h && tip_h == 1 {
@@ -475,7 +453,10 @@ fn paint_right_wick(rgb: &mut [u8], w: WickPixels) {
         } else {
             w.fill_rgb
         };
-        rgb[off..off + 3].copy_from_slice(&px);
+        for x in [0usize, FRONT_W - 1] {
+            let off = (y * FRONT_W + x) * 3;
+            rgb[off..off + 3].copy_from_slice(&px);
+        }
     }
 }
 
