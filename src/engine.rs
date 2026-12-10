@@ -402,7 +402,7 @@ impl Engine {
     }
 
     async fn ensure_png(&mut self, word: &BusybarWord, view: FrontView) -> Result<String> {
-        let name = format!("front-{}-{}.png", word.vocab_id, view.as_str());
+        let name = format!("f2-{}-{}.png", word.vocab_id, view.as_str());
         let png = if let Some(cached) = self.png_cache.get(&name) {
             cached.clone()
         } else {

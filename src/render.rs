@@ -115,6 +115,13 @@ impl LedRenderer {
         .trim();
 
         let profile = ScriptProfile::detect(text);
+        let (shaped_text, marks) = if language == Language::Japanese && view != FrontView::Meaning {
+            decompose_voiced_kana(text)
+        } else {
+            (text.to_string(), Vec::new())
+        };
+        let has_marks = !marks.is_empty();
+
         let family = match (view, language) {
             (FrontView::Meaning, _) => Family::SansSerif,
             (_, Language::Japanese) => Family::Name("Noto Sans CJK JP"),
@@ -122,20 +129,31 @@ impl LedRenderer {
             (_, Language::Korean) => Family::Name("Noto Sans CJK KR"),
             _ => Family::SansSerif,
         };
-        let attrs = Attrs::new().family(family).weight(profile.weight());
+        let weight = if has_marks {
+            Weight::NORMAL
+        } else {
+            profile.weight()
+        };
+        let attrs = Attrs::new().family(family).weight(weight);
 
-        // Fit the largest crisp pixel size that stays inside the usable 68 px width (x = 2..70).
-        let candidates: &[f32] = match profile {
-            ScriptProfile::Kanji | ScriptProfile::Kana => &[15.0, 13.0, 12.0, 11.0, 10.0],
-            ScriptProfile::Latin => &[13.0, 12.0, 11.0, 10.0, 9.0],
+        // Fit the largest crisp pixel size that stays inside the usable width (x = 2..70).
+        let (fit_w, candidates): (f32, &[f32]) = if has_marks {
+            (66.0, &[14.0, 13.0, 12.0, 11.0, 10.0, 9.0, 8.0])
+        } else {
+            match profile {
+                ScriptProfile::Kanji | ScriptProfile::Kana => {
+                    (68.0, &[15.0, 13.0, 12.0, 11.0, 10.0, 9.0, 8.0])
+                }
+                ScriptProfile::Latin => (68.0, &[13.0, 12.0, 11.0, 10.0, 9.0]),
+            }
         };
         let mut chosen = *candidates.last().unwrap();
         let mut buf = Buffer::new(&mut self.font_system, Metrics::new(chosen, 16.0));
         for &size in candidates {
             let mut trial = Buffer::new(&mut self.font_system, Metrics::new(size, 16.0));
             trial.set_wrap(Wrap::None);
-            trial.set_size(Some(68.0), Some(16.0));
-            trial.set_text(text, &attrs, Shaping::Advanced, Some(Align::Center));
+            trial.set_size(Some(fit_w), Some(16.0));
+            trial.set_text(&shaped_text, &attrs, Shaping::Advanced, Some(Align::Center));
             trial.shape_until_scroll(&mut self.font_system, false);
             let line_w = trial
                 .layout_runs()
@@ -143,11 +161,26 @@ impl LedRenderer {
                 .fold(0.0_f32, f32::max);
             chosen = size;
             buf = trial;
-            if line_w <= 67.0 {
+            if line_w <= fit_w - 1.0 {
                 break;
             }
         }
-        let _ = chosen;
+
+        let glyph_boxes: Vec<GlyphBox> = if has_marks {
+            buf.layout_runs()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|g| GlyphBox {
+                    left: g.x.floor() as i32 + 2,
+                    right: (g.x + g.w).round() as i32 + 2,
+                    mark: marks
+                        .iter()
+                        .find(|&&(bi, _, _)| bi == g.start)
+                        .map(|&(_, base, mk)| (base, mk)),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Rasterize into a temporary alpha canvas so we can vertically center by true inked bounds.
         let mut raw = vec![0.0_f32; FRONT_W * FRONT_H];
@@ -185,8 +218,14 @@ impl LedRenderer {
         );
 
         let alpha = if min_y <= max_y {
-            let target_top = (FRONT_H.saturating_sub(max_y - min_y + 1)) / 2;
-            let shift = target_top as isize - min_y as isize;
+            let bias_down: isize = if has_marks && (max_y - min_y + 1) <= 13 {
+                1
+            } else {
+                0
+            };
+            let max_top = FRONT_H.saturating_sub(max_y - min_y + 1) as isize;
+            let target_top = ((max_top / 2) + bias_down).clamp(0, max_top);
+            let shift = target_top - min_y as isize;
             if shift == 0 {
                 raw
             } else {
@@ -205,7 +244,14 @@ impl LedRenderer {
             raw
         };
 
-        let sharp = enhance_local_contrast(&alpha, profile);
+        let mut sharp = if has_marks && matches!(profile, ScriptProfile::Kana) {
+            enhance_local_contrast_params(&alpha, (0.70, 0.16, 0.88))
+        } else {
+            enhance_local_contrast(&alpha, profile)
+        };
+        if has_marks {
+            stamp_kana_marks(&mut sharp, &glyph_boxes, chosen);
+        }
         let color = view.color_rgb(language);
         let accent = language.accent_rgb();
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
@@ -242,8 +288,150 @@ impl LedRenderer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KanaMark {
+    Dakuten,
+    Handakuten,
+}
+
+struct GlyphBox {
+    left: i32,
+    right: i32,
+    mark: Option<(char, KanaMark)>,
+}
+
+fn decompose_kana_char(ch: char) -> Option<(char, KanaMark)> {
+    use KanaMark::{Dakuten as D, Handakuten as H};
+    let pair = match ch {
+        'が' => ('か', D),
+        'ぎ' => ('き', D),
+        'ぐ' => ('く', D),
+        'げ' => ('け', D),
+        'ご' => ('こ', D),
+        'ざ' => ('さ', D),
+        'じ' => ('し', D),
+        'ず' => ('す', D),
+        'ぜ' => ('せ', D),
+        'ぞ' => ('そ', D),
+        'だ' => ('た', D),
+        'ぢ' => ('ち', D),
+        'づ' => ('つ', D),
+        'で' => ('て', D),
+        'ど' => ('と', D),
+        'ば' => ('は', D),
+        'び' => ('ひ', D),
+        'ぶ' => ('ふ', D),
+        'べ' => ('へ', D),
+        'ぼ' => ('ほ', D),
+        'ぱ' => ('は', H),
+        'ぴ' => ('ひ', H),
+        'ぷ' => ('ふ', H),
+        'ぺ' => ('へ', H),
+        'ぽ' => ('ほ', H),
+        'ゔ' => ('う', D),
+        'ガ' => ('カ', D),
+        'ギ' => ('キ', D),
+        'グ' => ('ク', D),
+        'ゲ' => ('ケ', D),
+        'ゴ' => ('コ', D),
+        'ザ' => ('サ', D),
+        'ジ' => ('シ', D),
+        'ズ' => ('ス', D),
+        'ゼ' => ('セ', D),
+        'ゾ' => ('ソ', D),
+        'ダ' => ('タ', D),
+        'ヂ' => ('チ', D),
+        'ヅ' => ('ツ', D),
+        'デ' => ('テ', D),
+        'ド' => ('ト', D),
+        'バ' => ('ハ', D),
+        'ビ' => ('ヒ', D),
+        'ブ' => ('フ', D),
+        'ベ' => ('ヘ', D),
+        'ボ' => ('ホ', D),
+        'パ' => ('ハ', H),
+        'ピ' => ('ヒ', H),
+        'プ' => ('フ', H),
+        'ペ' => ('ヘ', H),
+        'ポ' => ('ホ', H),
+        'ヴ' => ('ウ', D),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn decompose_voiced_kana(text: &str) -> (String, Vec<(usize, char, KanaMark)>) {
+    let mut base_str = String::with_capacity(text.len());
+    let mut marks = Vec::new();
+    for ch in text.chars() {
+        let byte_idx = base_str.len();
+        if let Some((base, mark)) = decompose_kana_char(ch) {
+            base_str.push(base);
+            marks.push((byte_idx, base, mark));
+        } else {
+            base_str.push(ch);
+        }
+    }
+    (base_str, marks)
+}
+
+/// Stamps pixel-crisp dakuten (`゛`) and hollow-ring handakuten (`゜`) marks at the top-right of
+/// each decomposed kana, scaling cleanly down to 8 px long words without clipping neighbors.
+fn stamp_kana_marks(alpha: &mut [f32], boxes: &[GlyphBox], font_size: f32) {
+    let compact = font_size <= 10.5;
+    for (idx, gb) in boxes.iter().enumerate() {
+        let Some((base_ch, mark)) = gb.mark else {
+            continue;
+        };
+        let next_left = boxes.get(idx + 1).map(|n| n.left).unwrap_or(70);
+        let max_right = next_left.min(70);
+        let pat: &[&[u8]] = match (mark, compact) {
+            (KanaMark::Dakuten, false) => &[&[1, 0, 1, 0], &[0, 1, 0, 1]],
+            (KanaMark::Dakuten, true) => &[&[1, 0, 1], &[1, 0, 1]],
+            (KanaMark::Handakuten, _) => &[&[1, 1, 1], &[1, 0, 1], &[1, 1, 1]],
+        };
+        let pw = pat[0].len() as i32;
+        let ph = pat.len() as i32;
+        let right_nudge = match base_ch {
+            'へ' | 'ヘ' if font_size >= 13.0 => 2,
+            'へ' | 'ヘ' | 'フ' | 'ふ' => 1,
+            _ => 0,
+        };
+        let ox = (gb.right - pw + right_nudge)
+            .min(max_right - pw)
+            .max(gb.left);
+        let oy: i32 = if font_size <= 10.0 { 1 } else { 0 };
+
+        for dy in -1..=ph {
+            for dx in -1..=pw {
+                let (px, py) = (ox + dx, oy + dy);
+                if !(2..70).contains(&px) || !(0..FRONT_H as i32).contains(&py) {
+                    continue;
+                }
+                let inside = dx >= 0 && dx < pw && dy >= 0 && dy < ph;
+                let slot = &mut alpha[(py as usize) * FRONT_W + (px as usize)];
+                if inside {
+                    *slot = if pat[dy as usize][dx as usize] != 0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                } else if px < next_left {
+                    *slot *= 0.2;
+                }
+            }
+        }
+    }
+}
+
 fn enhance_local_contrast(alpha: &[f32], profile: ScriptProfile) -> Vec<f32> {
-    let (amount, floor, gamma) = profile.contrast();
+    enhance_local_contrast_params(alpha, profile.contrast())
+}
+
+fn enhance_local_contrast_params(
+    alpha: &[f32],
+    (amount, floor, gamma): (f32, f32, f32),
+) -> Vec<f32> {
     let at = |x: isize, y: isize| -> f32 {
         if (0..FRONT_W as isize).contains(&x) && (0..FRONT_H as isize).contains(&y) {
             alpha[(y as usize) * FRONT_W + (x as usize)]
