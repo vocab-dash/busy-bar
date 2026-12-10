@@ -47,10 +47,15 @@ impl Transport {
 pub enum InputEvent {
     ButtonShort,
     ButtonLong,
+    Back,
+    SwitchMode(u32),
     WheelNext,
     WheelPrev,
+    WheelPress,
+    WheelRelease,
     WheelClick,
-    WheelLong,
+    WheelHoldStart,
+    WheelHoldEnd,
 }
 
 pub struct BusybarClient {
@@ -204,13 +209,14 @@ impl BusybarClient {
 
     async fn post_audio(&self, body: Value) -> Result<()> {
         let url = self.url("/audio/play");
-        // Stop any currently playing sound so the speaker channel is never busy.
+        // Stop any currently playing sound and pause briefly so the audio task is ready.
         let _ = self
             .http
             .delete(&url)
             .headers(self.auth_headers()?)
             .send()
             .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         let resp = self
             .http
             .post(&url)
@@ -304,6 +310,7 @@ async fn listen_ws(ws_url: &str, headers: &HeaderMap, tx: &mpsc::Sender<InputEve
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawPbInput {
     Button { button: u32, released: bool },
+    Switch(u32),
     Encoder(i32),
 }
 
@@ -318,6 +325,23 @@ impl ButtonTracker {
             RawPbInput::Encoder(delta) if delta > 0 => Some(InputEvent::WheelNext),
             RawPbInput::Encoder(delta) if delta < 0 => Some(InputEvent::WheelPrev),
             RawPbInput::Encoder(_) => None,
+            RawPbInput::Switch(pos) => Some(InputEvent::SwitchMode(pos)),
+            RawPbInput::Button {
+                button: 0,
+                released: false,
+            } => Some(InputEvent::WheelPress),
+            RawPbInput::Button {
+                button: 0,
+                released: true,
+            } => Some(InputEvent::WheelRelease),
+            RawPbInput::Button {
+                button: 1,
+                released: true,
+            } => Some(InputEvent::Back),
+            RawPbInput::Button {
+                button: 1,
+                released: false,
+            } => None,
             RawPbInput::Button {
                 button,
                 released: false,
@@ -336,10 +360,8 @@ impl ButtonTracker {
                     .map(|(_, t)| now.duration_since(t))
                     .unwrap_or_default();
                 match button {
-                    0 if held >= Duration::from_millis(600) => Some(InputEvent::WheelLong),
-                    0 => Some(InputEvent::WheelClick), // OK (knob click)
-                    1 | 2 if held >= Duration::from_millis(600) => Some(InputEvent::ButtonLong),
-                    1 | 2 => Some(InputEvent::ButtonShort), // BACK / START
+                    2 if held >= Duration::from_millis(600) => Some(InputEvent::ButtonLong),
+                    2 => Some(InputEvent::ButtonShort), // START
                     _ => None,
                 }
             }
@@ -385,6 +407,17 @@ fn parse_input_pb(data: &[u8], out: &mut Vec<RawPbInput>) {
                     button,
                     released: action == 1,
                 });
+            }
+            2 => {
+                let mut pos = 0u32;
+                for (sf, sv) in PbFields(sub) {
+                    if sf == 1
+                        && let PbVal::Varint(v) = sv
+                    {
+                        pos = v as u32;
+                    }
+                }
+                out.push(RawPbInput::Switch(pos));
             }
             3 => {
                 let mut delta = 0i32;
@@ -594,7 +627,7 @@ mod tests {
                 },
                 t0
             ),
-            None
+            Some(InputEvent::WheelPress)
         );
         assert_eq!(
             tracker.map(
@@ -604,7 +637,17 @@ mod tests {
                 },
                 t0 + Duration::from_millis(700)
             ),
-            Some(InputEvent::WheelLong)
+            Some(InputEvent::WheelRelease)
+        );
+        assert_eq!(
+            tracker.map(
+                RawPbInput::Button {
+                    button: 1,
+                    released: true
+                },
+                t0
+            ),
+            Some(InputEvent::Back)
         );
         assert_eq!(
             tracker.map(

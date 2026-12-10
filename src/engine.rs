@@ -44,6 +44,7 @@ pub struct Engine {
     show_countdown_text: bool,
     last_countdown_sec: Option<i64>,
     last_wick_state: Option<WickVisual>,
+    yielded: bool,
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
     celebrated_at: Option<DateTime<Utc>>,
@@ -70,6 +71,7 @@ impl Engine {
             show_countdown_text: false,
             last_countdown_sec: None,
             last_wick_state: None,
+            yielded: false,
             flash_bright: true,
             last_nudge_chime: None,
             celebrated_at: None,
@@ -82,9 +84,15 @@ impl Engine {
     }
 
     pub fn is_nudging_unanswered(&self) -> bool {
-        self.state
-            .as_ref()
-            .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done == 0)
+        !self.yielded
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done == 0)
+    }
+
+    pub fn is_yielded(&self) -> bool {
+        self.yielded
     }
 
     fn server_now(&self) -> DateTime<Utc> {
@@ -180,7 +188,15 @@ impl Engine {
             self.celebration_dismissed = false;
         }
 
+        if entering_alarm {
+            // A newly due review nudge resumes the display even if previously yielded.
+            self.yielded = false;
+        }
+
         self.state = Some(next);
+        if self.yielded {
+            return Ok(());
+        }
         self.redraw().await?;
 
         if entering_done {
@@ -193,6 +209,9 @@ impl Engine {
     }
 
     pub async fn tick_1s(&mut self) -> Result<()> {
+        if self.yielded {
+            return Ok(());
+        }
         let Some(st) = self.state.clone() else {
             return Ok(());
         };
@@ -254,11 +273,52 @@ impl Engine {
     }
 
     pub async fn handle_input(&mut self, ev: InputEvent) -> Result<()> {
+        match ev {
+            InputEvent::Back => {
+                if !self.yielded {
+                    tracing::info!("Back pressed; yielding display to BUSY Bar");
+                    self.yielded = true;
+                    self.show_countdown_text = false;
+                    self.bar.clear_all().await;
+                }
+                return Ok(());
+            }
+            InputEvent::SwitchMode(pos) => {
+                // 0 = BUSY, 1 = CUSTOM, 2 = OFF, 3 = APPS, 4 = SETTINGS
+                if pos >= 2 {
+                    if !self.yielded {
+                        tracing::info!(pos, "mode switch moved away; yielding display");
+                        self.yielded = true;
+                        self.show_countdown_text = false;
+                        self.bar.clear_all().await;
+                    }
+                } else if self.yielded {
+                    tracing::info!(pos, "mode switch returned; resuming display");
+                    self.yielded = false;
+                    self.redraw().await?;
+                }
+                return Ok(());
+            }
+            InputEvent::ButtonLong if self.yielded => {
+                tracing::info!("Start held while yielded; resuming display");
+                self.yielded = false;
+                return self.redraw().await;
+            }
+            _ if self.yielded => return Ok(()),
+            _ => {}
+        }
+
         let Some(st) = self.state.clone() else {
             return Ok(());
         };
         let mode = self.effective_mode(&st);
         if mode == BusybarMode::Celebrating {
+            if matches!(
+                ev,
+                InputEvent::WheelHoldEnd | InputEvent::WheelPress | InputEvent::WheelRelease
+            ) {
+                return Ok(());
+            }
             self.celebration_dismissed = true;
             let delta = if ev == InputEvent::WheelPrev { -1 } else { 1 };
             return self.step_word(delta).await;
@@ -273,26 +333,27 @@ impl Engine {
                 self.step_word(-1).await?;
             }
             InputEvent::WheelClick => {
-                if self.show_countdown_text {
-                    self.show_countdown_text = false;
-                } else {
-                    self.cycle_view();
-                }
+                self.show_countdown_text = false;
+                self.cycle_view();
                 self.redraw().await?;
             }
-            InputEvent::WheelLong if mode == BusybarMode::Nudging => {
+            InputEvent::WheelHoldStart if mode == BusybarMode::Nudging => {
                 let next = self.server.snooze_nudge(15).await?;
                 self.apply_state(next).await?;
             }
-            InputEvent::WheelLong => {
+            InputEvent::WheelHoldStart => {
+                if let Some(r) = self.remaining_secs(&st).filter(|&r| r > 0) {
+                    self.show_countdown_text = true;
+                    self.last_countdown_sec = Some(r);
+                    self.redraw().await?;
+                }
+            }
+            InputEvent::WheelHoldEnd => {
                 if self.show_countdown_text {
                     self.show_countdown_text = false;
                     self.last_countdown_sec = None;
-                } else if let Some(r) = self.remaining_secs(&st).filter(|&r| r > 0) {
-                    self.show_countdown_text = true;
-                    self.last_countdown_sec = Some(r);
+                    self.redraw().await?;
                 }
-                self.redraw().await?;
             }
             InputEvent::ButtonShort if mode == BusybarMode::Nudging => self.sync_state().await?,
             InputEvent::ButtonShort => match st.config.button_action {
@@ -320,11 +381,18 @@ impl Engine {
                 self.cycle_view();
                 self.redraw().await?;
             }
+            InputEvent::Back
+            | InputEvent::SwitchMode(_)
+            | InputEvent::WheelPress
+            | InputEvent::WheelRelease => {}
         }
         Ok(())
     }
 
     pub async fn step_delta(&mut self, delta: isize) -> Result<()> {
+        if self.yielded {
+            return Ok(());
+        }
         let Some(st) = self.state.clone() else {
             return Ok(());
         };

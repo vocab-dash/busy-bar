@@ -101,6 +101,11 @@ async fn main() -> Result<()> {
     let wheel_timer = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(wheel_timer);
 
+    let mut ok_pressed = false;
+    let mut ok_holding = false;
+    let ok_hold_timer = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(ok_hold_timer);
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -122,12 +127,32 @@ async fn main() -> Result<()> {
                     pending_wheel_delta = (pending_wheel_delta - 1).clamp(-12, 12);
                     wheel_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(80));
                 }
+                InputEvent::WheelPress => {
+                    ok_pressed = true;
+                    ok_holding = false;
+                    ok_hold_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(280));
+                }
+                InputEvent::WheelRelease => {
+                    let was_holding = ok_holding;
+                    ok_pressed = false;
+                    ok_holding = false;
+                    let mapped = if was_holding { InputEvent::WheelHoldEnd } else { InputEvent::WheelClick };
+                    if let Err(e) = engine.handle_input(mapped).await {
+                        tracing::warn!("input {mapped:?} failed: {e:#}");
+                    }
+                }
                 other => {
                     if let Err(e) = engine.handle_input(other).await {
                         tracing::warn!("input {other:?} failed: {e:#}");
                     }
                 }
             },
+            () = &mut ok_hold_timer, if ok_pressed && !ok_holding => {
+                ok_holding = true;
+                if let Err(e) = engine.handle_input(InputEvent::WheelHoldStart).await {
+                    tracing::warn!("wheel hold start failed: {e:#}");
+                }
+            }
             () = &mut wheel_timer, if pending_wheel_delta != 0 => {
                 let delta = std::mem::take(&mut pending_wheel_delta);
                 if let Err(e) = engine.step_delta(delta).await {
