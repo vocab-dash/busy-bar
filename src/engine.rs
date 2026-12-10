@@ -687,7 +687,7 @@ impl Engine {
             return Ok(());
         };
         let back = rect("back_blank", "back", 0, 0, 160, 80, BLACK);
-        let blank_overlay = scrolling_text("overlay_text", 3, 2, 67, " ", TRANSPARENT);
+        let blank_overlay = scrolling_text("overlay_text", 36, 8, 66, " ", TRANSPARENT);
 
         // Every mode renders into the exact same `["front", "overlay_text", "back_blank"]` layout
         // so `BusybarClient::draw` updates in place with zero `DELETE` and zero screen flash.
@@ -800,9 +800,9 @@ impl Engine {
                             let slot = self.render_chrome_png_slot(word.language, wick_px).await?;
                             let overlay = scrolling_text(
                                 "overlay_text",
-                                3,
-                                2,
-                                if rem.is_some() { 67 } else { 68 },
+                                36,
+                                8,
+                                if rem.is_some() { 66 } else { 68 },
                                 &clean_meaning,
                                 &accent,
                             );
