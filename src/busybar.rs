@@ -115,6 +115,17 @@ impl BusybarClient {
         if self.uploaded.lock().unwrap().contains(name) {
             return Ok(());
         }
+        self.upload_asset_force(name, bytes).await?;
+        let mut guard = self.uploaded.lock().unwrap();
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(name.to_string());
+        Ok(())
+    }
+
+    /// Always uploads `bytes` under `name` (bypassing the uploaded-name cache) for rotating slots.
+    pub async fn upload_asset_force(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let url = format!(
             "{}?application_name={APP_NAME}&file={name}",
             self.url("/assets/upload")
@@ -135,11 +146,6 @@ impl BusybarClient {
                 resp.text().await.unwrap_or_default()
             );
         }
-        let mut guard = self.uploaded.lock().unwrap();
-        if guard.len() > 256 {
-            guard.clear();
-        }
-        guard.insert(name.to_string());
         Ok(())
     }
 

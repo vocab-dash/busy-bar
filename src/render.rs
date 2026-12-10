@@ -12,6 +12,13 @@ use crate::model::Language;
 pub const FRONT_W: usize = 72;
 pub const FRONT_H: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WickPixels {
+    pub full_h: u32,
+    pub fill_rgb: [u8; 3],
+    pub tip_rgb: Option<[u8; 3]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FrontView {
     #[default]
@@ -105,6 +112,7 @@ impl LedRenderer {
         reading: &str,
         meaning: &str,
         view: FrontView,
+        wick: Option<WickPixels>,
     ) -> Result<Vec<u8>> {
         let text = match view {
             FrontView::Word => spelling,
@@ -264,27 +272,110 @@ impl LedRenderer {
                 rgb[off + 2] = (f32::from(color[2]) * cov).round() as u8;
             }
         }
-        // 1 px left language accent stripe with softly tapered top/bottom endpoints.
-        for y in 0..FRONT_H {
-            let factor = if y == 0 || y + 1 == FRONT_H {
-                0.55
-            } else {
-                1.0
-            };
-            let off = y * FRONT_W * 3;
-            rgb[off] = (f32::from(accent[0]) * factor).round() as u8;
-            rgb[off + 1] = (f32::from(accent[1]) * factor).round() as u8;
-            rgb[off + 2] = (f32::from(accent[2]) * factor).round() as u8;
+        paint_left_accent(&mut rgb, accent);
+        if let Some(w) = wick {
+            paint_right_wick(&mut rgb, w);
         }
+        encode_rgb_png(&rgb)
+    }
 
-        let mut out = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut out, FRONT_W as u32, FRONT_H as u32);
-            enc.set_color(png::ColorType::Rgb);
-            enc.set_depth(png::BitDepth::Eight);
-            enc.write_header()?.write_image_data(&rgb)?;
+    /// Renders the hold-to-peek `MM:SS` / `XhMM` countdown directly into a 72×16 RGB PNG so
+    /// switching between Word and Countdown updates the same `"front"` element with zero flash.
+    pub fn render_countdown_png(
+        &self,
+        language: Language,
+        label: &str,
+        color: [u8; 3],
+        wick: WickPixels,
+    ) -> Result<Vec<u8>> {
+        let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
+        paint_left_accent(&mut rgb, language.accent_rgb());
+        paint_right_wick(&mut rgb, wick);
+
+        // Crisp 5×9 LED pixel digits centered in usable x = 2..70, y = 3..12.
+        let glyph_w = |ch: char| -> i32 { if ch == ':' { 2 } else { 5 } };
+        let spacing = 2i32;
+        let total_w: i32 = label.chars().map(glyph_w).sum::<i32>()
+            + spacing * (label.chars().count().saturating_sub(1) as i32);
+        let mut cx = 2 + (68 - total_w) / 2;
+        let y0 = 3i32;
+        for ch in label.chars() {
+            let gw = glyph_w(ch);
+            for (ry, bits) in digit_5x9(ch).iter().enumerate() {
+                for rx in 0..gw {
+                    if (bits & (1 << (gw - 1 - rx))) != 0 {
+                        let (px, py) = (cx + rx, y0 + ry as i32);
+                        if (2..70).contains(&px) && (0..FRONT_H as i32).contains(&py) {
+                            let off = (py as usize * FRONT_W + px as usize) * 3;
+                            rgb[off..off + 3].copy_from_slice(&color);
+                        }
+                    }
+                }
+            }
+            cx += gw + spacing;
         }
-        Ok(out)
+        encode_rgb_png(&rgb)
+    }
+}
+
+fn paint_left_accent(rgb: &mut [u8], accent: [u8; 3]) {
+    for y in 0..FRONT_H {
+        let factor = if y == 0 || y + 1 == FRONT_H {
+            0.55
+        } else {
+            1.0
+        };
+        let off = y * FRONT_W * 3;
+        rgb[off] = (f32::from(accent[0]) * factor).round() as u8;
+        rgb[off + 1] = (f32::from(accent[1]) * factor).round() as u8;
+        rgb[off + 2] = (f32::from(accent[2]) * factor).round() as u8;
+    }
+}
+
+fn paint_right_wick(rgb: &mut [u8], w: WickPixels) {
+    const TRACK: [u8; 3] = [20, 20, 24]; // #141418
+    let tip_h = usize::from(w.tip_rgb.is_some());
+    let full_h = (w.full_h as usize).min(FRONT_H);
+    let empty_h = FRONT_H.saturating_sub(full_h + tip_h);
+    for y in 0..FRONT_H {
+        let off = (y * FRONT_W + (FRONT_W - 1)) * 3;
+        let px = if y < empty_h {
+            TRACK
+        } else if y == empty_h && tip_h == 1 {
+            w.tip_rgb.unwrap_or(TRACK)
+        } else {
+            w.fill_rgb
+        };
+        rgb[off..off + 3].copy_from_slice(&px);
+    }
+}
+
+fn encode_rgb_png(rgb: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, FRONT_W as u32, FRONT_H as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(rgb)?;
+    }
+    Ok(out)
+}
+
+fn digit_5x9(ch: char) -> [u8; 9] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x01, 0x06, 0x08, 0x10, 0x10, 0x1F],
+        '3' => [0x0E, 0x11, 0x01, 0x01, 0x06, 0x01, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x11, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x02, 0x04, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x11, 0x0E],
+        'h' => [0x10, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11],
+        ':' => [0x00, 0x00, 0x03, 0x03, 0x00, 0x03, 0x03, 0x00, 0x00],
+        _ => [0x00; 9],
     }
 }
 
@@ -498,6 +589,7 @@ mod tests {
                 "としょかん",
                 "library",
                 FrontView::Word,
+                None,
             )
             .unwrap();
         let meaning = r
@@ -507,6 +599,7 @@ mod tests {
                 "としょかん",
                 "library",
                 FrontView::Meaning,
+                None,
             )
             .unwrap();
         assert_eq!(&word[..8], b"\x89PNG\r\n\x1a\n");
