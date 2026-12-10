@@ -316,6 +316,21 @@ impl LedRenderer {
         }
         encode_rgb_png(&rgb)
     }
+
+    /// Renders just the black background, 1 px left accent stripe, and optional 1 px right wick so
+    /// native scrolling text overlays share the exact same `"front"` PNG element as static views.
+    pub fn render_chrome_png(
+        &self,
+        language: Language,
+        wick: Option<WickPixels>,
+    ) -> Result<Vec<u8>> {
+        let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
+        paint_left_accent(&mut rgb, language.accent_rgb());
+        if let Some(w) = wick {
+            paint_right_wick(&mut rgb, w);
+        }
+        encode_rgb_png(&rgb)
+    }
 }
 
 fn paint_left_accent(rgb: &mut [u8], accent: [u8; 3]) {

@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
-use serde_json::Value;
 
 use crate::audio::ogg_opus_to_wav;
 use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text, text};
-use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
+use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord, Language};
 use crate::render::{FrontView, LedRenderer, WickPixels};
 use crate::server::VocabDashClient;
 
@@ -20,6 +19,7 @@ const STALL_AFTER: Duration = Duration::from_secs(120);
 const SNOOZE_MINS: u16 = 5;
 const MAX_SNOOZES: u8 = 3;
 const BLACK: &str = "#000000FF";
+const TRANSPARENT: &str = "#00000000";
 const WHITE: &str = "#FFF7EDFF";
 const AMBER: &str = "#F59E0BFF";
 const GOLD: &str = "#FCD34DFF";
@@ -27,7 +27,6 @@ const RED: &str = "#FF1800FF";
 const ORANGE_RED: &str = "#FF5500FF";
 const DARK_RED: &str = "#450A0AFF";
 const EMERALD: &str = "#10B981FF";
-const TRACK: &str = "#141418FF";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -49,7 +48,7 @@ pub struct Engine {
     last_rotate: Instant,
     show_countdown_text: bool,
     last_countdown_sec: Option<i64>,
-    last_wick_state: Option<WickVisual>,
+    last_wick_state: Option<WickPixels>,
     yielded: bool,
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
@@ -578,6 +577,25 @@ impl Engine {
         self.upload_live_front_png(&png).await
     }
 
+    async fn render_chrome_png_slot(
+        &mut self,
+        language: Language,
+        wick: Option<WickPixels>,
+    ) -> Result<&'static str> {
+        let key = format!("chrome-{language:?}-{wick:?}");
+        let png = if let Some(cached) = self.png_cache.get(&key) {
+            cached.clone()
+        } else {
+            let rendered = self.renderer.render_chrome_png(language, wick)?;
+            if self.png_cache.len() >= 256 {
+                self.png_cache.clear();
+            }
+            self.png_cache.insert(key, rendered.clone());
+            rendered
+        };
+        self.upload_live_front_png(&png).await
+    }
+
     async fn prefetch_next(&mut self) {
         let Some(st) = self.state.clone() else { return };
         if st.mode == BusybarMode::Ambient && st.words.len() > 1 {
@@ -585,7 +603,7 @@ impl Engine {
             let wick = self
                 .remaining_secs(&st)
                 .filter(|&r| r > 0)
-                .map(|r| compute_wick(r, countdown_span_secs(&st)).pixels);
+                .map(|r| compute_wick(r, countdown_span_secs(&st)));
             let key = format!("f2-{}-word-{wick:?}", next.vocab_id);
             if !self.png_cache.contains_key(&key)
                 && let Ok(rendered) = self.renderer.render_front_png(
@@ -730,11 +748,11 @@ impl Engine {
             BusybarMode::Ambient => {
                 let rem = self.remaining_secs(&st).filter(|&r| r > 0);
                 let span_secs = countdown_span_secs(&st);
-                let wick_vis = rem.map(|r| compute_wick(r, span_secs));
-                let wick_px = wick_vis.as_ref().map(|w| w.pixels);
-                self.last_wick_state = wick_vis;
+                let wick_px = rem.map(|r| compute_wick(r, span_secs));
+                self.last_wick_state = wick_px;
 
-                if self.show_countdown_text
+                let blank_overlay = scrolling_text("overlay_text", 3, 2, 67, " ", TRANSPARENT);
+                let (slot, overlay) = if self.show_countdown_text
                     && let Some(r) = rem
                     && let Some(wp) = wick_px
                 {
@@ -744,64 +762,45 @@ impl Engine {
                         wp.fill_rgb,
                         wp,
                     )?;
-                    let slot = self.upload_live_front_png(&png).await?;
-                    return self.bar.draw(vec![image("front", slot), back], None).await;
-                }
-
-                let mut els = Vec::new();
-                if let Some(word) = self.current_word().cloned() {
+                    (self.upload_live_front_png(&png).await?, blank_overlay)
+                } else if let Some(word) = self.current_word().cloned() {
                     let clean_meaning = sanitize_scroll_ascii(&word.meaning);
                     if self.view == FrontView::Meaning
                         && clean_meaning.is_ascii()
                         && clean_meaning.len() > 10
                     {
                         let accent = word.language.accent_rgba();
-                        els.push(rect("f_bg", "front", 0, 0, 72, 16, BLACK));
-                        els.push(rect("f_stripe", "front", 0, 0, 1, 16, &accent));
-                        els.push(scrolling_text(
-                            "f_meaning",
+                        let slot = self.render_chrome_png_slot(word.language, wick_px).await?;
+                        let overlay = scrolling_text(
+                            "overlay_text",
                             3,
                             2,
                             if rem.is_some() { 67 } else { 68 },
                             &clean_meaning,
                             &accent,
-                        ));
-                        if let Some(r) = rem {
-                            append_wick(&mut els, r, span_secs);
-                        }
+                        );
+                        (slot, overlay)
                     } else {
                         let slot = self.render_word_png_slot(&word, self.view, wick_px).await?;
-                        els.push(image("front", slot));
+                        (slot, blank_overlay)
                     }
                 } else {
-                    let accent = st.config.language.accent_rgba();
-                    els.push(rect("f_bg", "front", 0, 0, 72, 16, BLACK));
-                    els.push(rect("f_stripe", "front", 0, 0, 1, 16, &accent));
-                    els.push(text(
-                        "f_empty",
-                        36,
-                        8,
+                    let png = self.renderer.render_front_png(
+                        st.config.language,
+                        "",
+                        "",
                         "ALL CAUGHT UP",
-                        &accent,
-                        "center",
-                        "small",
-                    ));
-                    if let Some(r) = rem {
-                        append_wick(&mut els, r, span_secs);
-                    }
-                }
-                els.push(back);
-                self.bar.draw(els, None).await
+                        FrontView::Meaning,
+                        wick_px,
+                    )?;
+                    (self.upload_live_front_png(&png).await?, blank_overlay)
+                };
+                self.bar
+                    .draw(vec![image("front", slot), overlay, back], None)
+                    .await
             }
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WickVisual {
-    pixels: WickPixels,
-    fill_color: String,
-    tip_color: Option<String>,
 }
 
 fn countdown_span_secs(st: &BusybarState) -> f32 {
@@ -851,7 +850,7 @@ pub fn format_countdown(remaining_secs: i64) -> String {
     }
 }
 
-fn compute_wick(remaining_secs: i64, span_secs: f32) -> WickVisual {
+fn compute_wick(remaining_secs: i64, span_secs: f32) -> WickPixels {
     let exact_h = ((remaining_secs as f32) / span_secs.max(1.0)).clamp(0.0, 1.0) * 16.0;
     let rgb = countdown_rgb(remaining_secs, span_secs);
     let full_h = (exact_h.floor() as u32).min(16);
@@ -878,37 +877,10 @@ fn compute_wick(remaining_secs: i64, span_secs: f32) -> WickVisual {
     } else {
         None
     };
-    WickVisual {
-        pixels: WickPixels {
-            full_h,
-            fill_rgb: rgb,
-            tip_rgb,
-        },
-        fill_color: rgba_hex(rgb),
-        tip_color: tip_rgb.map(rgba_hex),
-    }
-}
-
-fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, span_secs: f32) {
-    let w = compute_wick(remaining_secs, span_secs);
-    let tip_h = u32::from(w.tip_color.is_some());
-    let empty_h = 16u32.saturating_sub(w.pixels.full_h + tip_h);
-    if empty_h > 0 {
-        els.push(rect("wick_bg", "front", 71, 0, 1, empty_h, TRACK));
-    }
-    if let Some(tip) = &w.tip_color {
-        els.push(rect("wick_tip", "front", 71, empty_h as i32, 1, 1, tip));
-    }
-    if w.pixels.full_h > 0 {
-        els.push(rect(
-            "wick_fill",
-            "front",
-            71,
-            (16 - w.pixels.full_h) as i32,
-            1,
-            w.pixels.full_h,
-            &w.fill_color,
-        ));
+    WickPixels {
+        full_h,
+        fill_rgb: rgb,
+        tip_rgb,
     }
 }
 
@@ -932,8 +904,8 @@ mod tests {
         assert_eq!(format_countdown(147), "02:27");
         assert_eq!(format_countdown(3720), "1h02");
         let mid = compute_wick(1012, 3600.0); // 4.5 LEDs -> 4 full + 1 dimmed tip
-        assert_eq!(mid.pixels.full_h, 4);
-        assert!(mid.tip_color.is_some());
+        assert_eq!(mid.full_h, 4);
+        assert!(mid.tip_rgb.is_some());
         assert_eq!(
             sanitize_scroll_ascii("don\u{2019}t \u{2014} wait\u{2026}"),
             "don't - wait..."
