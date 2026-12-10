@@ -1,0 +1,156 @@
+//! CLI entrypoint for `vocab-dash-busybar`.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+use vocab_dash_busybar::audio::{DEFAULT_SAMPLE_RATE, resolve_sample_rate};
+use vocab_dash_busybar::busybar::{BusybarClient, InputEvent, Transport};
+use vocab_dash_busybar::engine::{Engine, Options};
+use vocab_dash_busybar::server::VocabDashClient;
+
+/// Companion daemon connecting a Flipper BUSY Bar to your Vocab Dash account.
+#[derive(Debug, Parser)]
+#[command(name = "vocab-dash-busybar", version, about)]
+struct Cli {
+    /// Vocab Dash server origin.
+    #[arg(
+        long,
+        env = "VOCAB_DASH_SERVER",
+        default_value = "https://vocabdash.com"
+    )]
+    server: String,
+    /// Personal BUSY Bar device token (`vdu_...`) from Vocab Dash Settings.
+    #[arg(long, env = "VOCAB_DASH_TOKEN")]
+    token: String,
+    /// Transport mode for talking to the BUSY Bar.
+    #[arg(long, env = "BUSYBAR_TRANSPORT", value_enum, default_value_t = Transport::Usb)]
+    transport: Transport,
+    /// Override BUSY Bar base URL (defaults per `--transport`).
+    #[arg(long, env = "BUSYBAR_URL")]
+    busybar_url: Option<String>,
+    /// BUSY Bar API token (`X-API-Token` for LAN, Bearer token for Cloud).
+    #[arg(long, env = "BUSYBAR_TOKEN")]
+    busybar_token: Option<String>,
+    /// Fallback polling interval in seconds (SSE delivers `<1s` updates).
+    #[arg(long, env = "BUSYBAR_POLL_SECS", default_value_t = 30)]
+    poll_secs: u64,
+    /// Pronunciation WAV sample rate (`16000`, `22050`, or `44100` Hz).
+    #[arg(long, env = "BUSYBAR_AUDIO_RATE", default_value_t = DEFAULT_SAMPLE_RATE)]
+    audio_rate: u32,
+    /// Hide the ambient right-edge next-nudge countdown wick.
+    #[arg(long, env = "BUSYBAR_NO_COUNTDOWN")]
+    no_countdown: bool,
+    /// Disable the repeating attention chime when a review nudge is due.
+    #[arg(long, env = "BUSYBAR_NO_NUDGE_SOUND")]
+    no_nudge_sound: bool,
+    /// Blank both displays outside the configured active hours.
+    #[arg(long, env = "BUSYBAR_BLANK_OUTSIDE_ACTIVE_HOURS")]
+    blank_outside_active_hours: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let bar_url = cli
+        .busybar_url
+        .unwrap_or_else(|| cli.transport.default_url().into());
+    let opts = Options {
+        audio_rate: resolve_sample_rate(cli.audio_rate),
+        show_countdown: !cli.no_countdown,
+        nudge_sound: !cli.no_nudge_sound,
+        blank_outside_active_hours: cli.blank_outside_active_hours,
+    };
+
+    tracing::info!(server = %cli.server, transport = ?cli.transport, busybar = %bar_url, audio_rate = opts.audio_rate, "starting vocab-dash-busybar");
+
+    let server = VocabDashClient::new(&cli.server, &cli.token)?;
+    let bar = BusybarClient::new(&bar_url, cli.transport, cli.busybar_token)?;
+
+    let (sse_tx, mut sse_rx) = mpsc::channel::<()>(32);
+    let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(64);
+    server.spawn_sse(sse_tx);
+    bar.spawn_ws_listener(input_tx);
+
+    let mut engine = Engine::new(server, bar, opts);
+    engine.clear_display().await;
+    if let Err(e) = engine.sync_state().await {
+        tracing::warn!("initial sync failed (will retry): {e:#}");
+    }
+
+    let mut poll = tokio::time::interval(Duration::from_secs(cli.poll_secs.max(5)));
+    let mut sec = tokio::time::interval(Duration::from_secs(1));
+    let mut flash = tokio::time::interval(Duration::from_millis(750));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    sec.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    flash.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll.tick().await;
+    sec.tick().await;
+    flash.tick().await;
+
+    let mut pending_wheel_delta: isize = 0;
+    let wheel_timer = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(wheel_timer);
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutting down; clearing BUSY Bar display");
+                engine.clear_display().await;
+                break;
+            }
+            Some(()) = sse_rx.recv() => {
+                if let Err(e) = engine.sync_state().await {
+                    tracing::warn!("SSE sync failed: {e:#}");
+                }
+            }
+            Some(ev) = input_rx.recv() => match ev {
+                InputEvent::WheelNext => {
+                    pending_wheel_delta = (pending_wheel_delta + 1).clamp(-12, 12);
+                    wheel_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(80));
+                }
+                InputEvent::WheelPrev => {
+                    pending_wheel_delta = (pending_wheel_delta - 1).clamp(-12, 12);
+                    wheel_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(80));
+                }
+                other => {
+                    if let Err(e) = engine.handle_input(other).await {
+                        tracing::warn!("input {other:?} failed: {e:#}");
+                    }
+                }
+            },
+            () = &mut wheel_timer, if pending_wheel_delta != 0 => {
+                let delta = std::mem::take(&mut pending_wheel_delta);
+                if let Err(e) = engine.step_delta(delta).await {
+                    tracing::warn!("wheel delta {delta} failed: {e:#}");
+                }
+            }
+            _ = poll.tick() => {
+                if let Err(e) = engine.sync_state().await {
+                    tracing::warn!("poll sync failed: {e:#}");
+                }
+            }
+            _ = sec.tick() => {
+                let res = if engine.next_nudge_due_now() { engine.sync_state().await } else { engine.tick_1s().await };
+                if let Err(e) = res {
+                    tracing::warn!("1s tick failed: {e:#}");
+                }
+            }
+            _ = flash.tick(), if engine.is_nudging_unanswered() => {
+                if let Err(e) = engine.tick_nudge_flash().await {
+                    tracing::warn!("flash tick failed: {e:#}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

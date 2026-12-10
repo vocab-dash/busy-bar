@@ -1,0 +1,582 @@
+//! Display state machine coordinating ambient vocab cards, countdown wick/beat, due-nudge
+//! alarm, live review progress, celebration, and spoken pronunciation audio.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use chrono::{DateTime, Timelike, Utc};
+use serde_json::Value;
+
+use crate::audio::ogg_opus_to_wav;
+use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text, text};
+use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
+use crate::render::{FrontView, LedRenderer};
+use crate::server::VocabDashClient;
+
+const NUDGE_CHIME: &str = "sounds/calendar_event_starts.snd";
+const DONE_CHIME: &str = "sounds/calendar_reminder_ends.snd";
+const BLACK: &str = "#000000FF";
+const WHITE: &str = "#FFF7EDFF";
+const AMBER: &str = "#F59E0BFF";
+const GOLD: &str = "#FCD34DFF";
+const SKY: &str = "#38BDF8FF";
+const EMERALD: &str = "#10B981FF";
+const TRACK: &str = "#111827FF";
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub audio_rate: u32,
+    pub show_countdown: bool,
+    pub nudge_sound: bool,
+    pub blank_outside_active_hours: bool,
+}
+
+pub struct Engine {
+    server: VocabDashClient,
+    bar: BusybarClient,
+    renderer: LedRenderer,
+    opts: Options,
+    state: Option<BusybarState>,
+    clock_offset_secs: i64,
+    word_idx: usize,
+    view: FrontView,
+    last_rotate: Instant,
+    last_wick_h: Option<u32>,
+    flash_bright: bool,
+    last_nudge_chime: Option<Instant>,
+    celebrated_at: Option<DateTime<Utc>>,
+    celebration_started: Option<Instant>,
+    celebration_dismissed: bool,
+    due_fetched_for: Option<DateTime<Utc>>,
+    png_cache: HashMap<String, Vec<u8>>,
+    wav_cache: HashMap<String, Vec<u8>>,
+}
+
+impl Engine {
+    pub fn new(server: VocabDashClient, bar: BusybarClient, opts: Options) -> Self {
+        let now = Instant::now();
+        Self {
+            server,
+            bar,
+            renderer: LedRenderer::new(),
+            opts,
+            state: None,
+            clock_offset_secs: 0,
+            word_idx: 0,
+            view: FrontView::Word,
+            last_rotate: now,
+            last_wick_h: None,
+            flash_bright: true,
+            last_nudge_chime: None,
+            celebrated_at: None,
+            celebration_started: None,
+            celebration_dismissed: false,
+            due_fetched_for: None,
+            png_cache: HashMap::new(),
+            wav_cache: HashMap::new(),
+        }
+    }
+
+    pub fn is_nudging_unanswered(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done == 0)
+    }
+
+    fn server_now(&self) -> DateTime<Utc> {
+        Utc::now() + chrono::Duration::seconds(self.clock_offset_secs)
+    }
+
+    fn effective_mode(&self, st: &BusybarState) -> BusybarMode {
+        if st.mode == BusybarMode::Celebrating
+            && (self.celebration_dismissed
+                || self
+                    .celebration_started
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(6)))
+        {
+            BusybarMode::Ambient
+        } else {
+            st.mode
+        }
+    }
+
+    fn remaining_secs(&self, st: &BusybarState) -> Option<i64> {
+        if !self.opts.show_countdown
+            || !st.config.nudge_enabled
+            || self.effective_mode(st) != BusybarMode::Ambient
+        {
+            return None;
+        }
+        Some((st.nudge.next_nudge_at? - self.server_now()).num_seconds())
+    }
+
+    pub fn next_nudge_due_now(&mut self) -> bool {
+        let Some(st) = &self.state else { return false };
+        let Some(next_at) = st.nudge.next_nudge_at else {
+            return false;
+        };
+        if !st.config.nudge_enabled
+            || st.mode != BusybarMode::Ambient
+            || self.due_fetched_for == Some(next_at)
+        {
+            return false;
+        }
+        if (next_at - self.server_now()).num_seconds() <= 0 {
+            self.due_fetched_for = Some(next_at);
+            return true;
+        }
+        false
+    }
+
+    fn current_word(&self) -> Option<&BusybarWord> {
+        let st = self.state.as_ref()?;
+        st.words.get(self.word_idx % st.words.len().max(1))
+    }
+
+    pub async fn sync_state(&mut self) -> Result<()> {
+        let next = self.server.fetch_state().await?;
+        self.apply_state(next).await
+    }
+
+    async fn apply_state(&mut self, next: BusybarState) -> Result<()> {
+        let prev_mode = self.state.as_ref().map(|s| s.mode);
+        let prev_id = self.current_word().map(|w| w.vocab_id);
+        self.clock_offset_secs = (next.server_time - Utc::now()).num_seconds();
+
+        if next.words.is_empty() {
+            self.word_idx = 0;
+        } else if let Some(pos) =
+            prev_id.and_then(|id| next.words.iter().position(|w| w.vocab_id == id))
+        {
+            self.word_idx = pos;
+        } else {
+            self.word_idx %= next.words.len();
+        }
+
+        let entering_alarm = next.mode == BusybarMode::Nudging
+            && next.nudge.done == 0
+            && prev_mode != Some(BusybarMode::Nudging);
+        let entering_done = next.mode == BusybarMode::Celebrating
+            && (prev_mode != Some(BusybarMode::Celebrating)
+                || next.nudge.completed_at != self.celebrated_at);
+
+        if next.mode != BusybarMode::Nudging {
+            self.last_nudge_chime = None;
+            self.flash_bright = true;
+        } else if entering_alarm {
+            self.flash_bright = true;
+        }
+        if entering_done {
+            self.celebrated_at = next.nudge.completed_at;
+            self.celebration_started = Some(Instant::now());
+            self.celebration_dismissed = false;
+        } else if next.mode != BusybarMode::Celebrating {
+            self.celebration_started = None;
+            self.celebration_dismissed = false;
+        }
+
+        self.state = Some(next);
+        self.redraw().await?;
+
+        if entering_done {
+            let _ = self.bar.play_stock_audio(DONE_CHIME).await;
+        } else if entering_alarm {
+            self.maybe_chime().await;
+        }
+        self.prefetch_next().await;
+        Ok(())
+    }
+
+    pub async fn tick_1s(&mut self) -> Result<()> {
+        let Some(st) = self.state.clone() else {
+            return Ok(());
+        };
+        if !st.config.enabled || self.outside_active_hours(&st) {
+            return Ok(());
+        }
+        if st.mode == BusybarMode::Celebrating && !self.celebration_dismissed {
+            if self
+                .celebration_started
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(6))
+            {
+                self.celebration_dismissed = true;
+                self.last_rotate = Instant::now();
+                self.redraw().await?;
+                self.prefetch_next().await;
+            }
+            return Ok(());
+        }
+        if self.effective_mode(&st) != BusybarMode::Ambient {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if st.words.len() > 1
+            && now.duration_since(self.last_rotate)
+                >= Duration::from_secs(u64::from(st.config.rotate_secs.max(5)))
+        {
+            return self.step_word(1).await;
+        }
+        let wick_h = self
+            .remaining_secs(&st)
+            .filter(|&r| r > 0)
+            .map(|r| wick_height(r, st.config.nudge_every_mins));
+        if wick_h != self.last_wick_h {
+            self.last_wick_h = wick_h;
+            self.redraw().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn tick_nudge_flash(&mut self) -> Result<()> {
+        if !self.is_nudging_unanswered() {
+            return Ok(());
+        }
+        self.flash_bright = !self.flash_bright;
+        self.redraw().await?;
+        self.maybe_chime().await;
+        Ok(())
+    }
+
+    pub async fn handle_input(&mut self, ev: InputEvent) -> Result<()> {
+        let Some(st) = self.state.clone() else {
+            return Ok(());
+        };
+        let mode = self.effective_mode(&st);
+        if mode == BusybarMode::Celebrating {
+            self.celebration_dismissed = true;
+            let delta = if ev == InputEvent::WheelPrev { -1 } else { 1 };
+            return self.step_word(delta).await;
+        }
+        match ev {
+            InputEvent::WheelNext => self.step_word(1).await?,
+            InputEvent::WheelPrev => self.step_word(-1).await?,
+            InputEvent::WheelClick => {
+                self.cycle_view();
+                self.redraw().await?;
+            }
+            InputEvent::WheelLong if mode == BusybarMode::Nudging => {
+                let next = self.server.snooze_nudge(15).await?;
+                self.apply_state(next).await?;
+            }
+            InputEvent::WheelLong => {
+                if let Err(e) = self.play_current_audio().await {
+                    tracing::warn!("audio playback failed: {e:#}");
+                }
+            }
+            InputEvent::ButtonShort if mode == BusybarMode::Nudging => self.sync_state().await?,
+            InputEvent::ButtonShort => match st.config.button_action {
+                BusybarButtonAction::PlayAudio => {
+                    if let Err(e) = self.play_current_audio().await {
+                        tracing::warn!("audio playback failed: {e:#}");
+                    }
+                }
+                BusybarButtonAction::ToggleMeaning => {
+                    self.cycle_view();
+                    self.redraw().await?;
+                }
+                BusybarButtonAction::NextWord => self.step_word(1).await?,
+            },
+            InputEvent::ButtonLong if mode == BusybarMode::Nudging => {
+                let next = self.server.snooze_nudge(15).await?;
+                self.apply_state(next).await?;
+            }
+            InputEvent::ButtonLong => {
+                self.cycle_view();
+                self.redraw().await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn step_delta(&mut self, delta: isize) -> Result<()> {
+        let Some(st) = self.state.clone() else {
+            return Ok(());
+        };
+        if self.effective_mode(&st) == BusybarMode::Celebrating {
+            self.celebration_dismissed = true;
+        }
+        self.step_word(delta).await
+    }
+
+    pub async fn clear_display(&self) {
+        self.bar.clear_all().await;
+    }
+
+    async fn step_word(&mut self, delta: isize) -> Result<()> {
+        let Some(len) = self
+            .state
+            .as_ref()
+            .map(|s| s.words.len())
+            .filter(|&n| n > 0)
+        else {
+            return Ok(());
+        };
+        self.word_idx = (self.word_idx as isize + delta).rem_euclid(len as isize) as usize;
+        self.view = FrontView::Word;
+        self.last_rotate = Instant::now();
+        self.redraw().await?;
+        self.prefetch_next().await;
+        Ok(())
+    }
+
+    fn cycle_view(&mut self) {
+        let has_reading = self
+            .current_word()
+            .is_some_and(|w| !w.reading.is_empty() && w.reading != w.spelling);
+        self.view = match self.view {
+            FrontView::Word if has_reading => FrontView::Reading,
+            FrontView::Word | FrontView::Reading => FrontView::Meaning,
+            FrontView::Meaning => FrontView::Word,
+        };
+    }
+
+    async fn play_current_audio(&mut self) -> Result<()> {
+        let Some(word) = self.current_word().cloned() else {
+            return Ok(());
+        };
+        let Some(path) = word.audio_ogg_path() else {
+            tracing::info!(vocab_id = word.vocab_id, spelling = %word.spelling, "word has no audio clip");
+            return Ok(());
+        };
+        let rate = self.opts.audio_rate;
+        let name = format!("word-{}-{rate}.wav", word.vocab_id);
+        let wav = if let Some(cached) = self.wav_cache.get(&name) {
+            cached.clone()
+        } else {
+            let ogg = self.server.fetch_bytes(&path).await?;
+            let decoded =
+                tokio::task::spawn_blocking(move || ogg_opus_to_wav(&ogg, rate)).await??;
+            if self.wav_cache.len() >= 128 {
+                self.wav_cache.clear();
+            }
+            self.wav_cache.insert(name.clone(), decoded.clone());
+            decoded
+        };
+        tracing::info!(asset = %name, bytes = wav.len(), spelling = %word.spelling, "playing word audio");
+        self.bar.upload_asset(&name, &wav).await?;
+        self.bar.play_audio(&name).await
+    }
+
+    async fn ensure_png(&mut self, word: &BusybarWord, view: FrontView) -> Result<String> {
+        let name = format!("front-{}-{}.png", word.vocab_id, view.as_str());
+        let png = if let Some(cached) = self.png_cache.get(&name) {
+            cached.clone()
+        } else {
+            let rendered = self.renderer.render_front_png(
+                word.language,
+                &word.spelling,
+                &word.reading,
+                &word.meaning,
+                view,
+            )?;
+            if self.png_cache.len() >= 256 {
+                self.png_cache.clear();
+            }
+            self.png_cache.insert(name.clone(), rendered.clone());
+            rendered
+        };
+        self.bar.upload_asset(&name, &png).await?;
+        Ok(name)
+    }
+
+    async fn prefetch_next(&mut self) {
+        let Some(st) = &self.state else { return };
+        if st.mode == BusybarMode::Ambient && st.words.len() > 1 {
+            let next = st.words[(self.word_idx + 1) % st.words.len()].clone();
+            let _ = self.ensure_png(&next, FrontView::Word).await;
+        }
+    }
+
+    async fn maybe_chime(&mut self) {
+        if !self.opts.nudge_sound || !self.is_nudging_unanswered() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_nudge_chime
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(6))
+        {
+            return;
+        }
+        self.last_nudge_chime = Some(now);
+        let _ = self.bar.play_stock_audio(NUDGE_CHIME).await;
+    }
+
+    fn outside_active_hours(&self, st: &BusybarState) -> bool {
+        if !self.opts.blank_outside_active_hours
+            || st.config.nudge_from_hour == st.config.nudge_until_hour
+        {
+            return false;
+        }
+        let h = chrono::Local::now().hour() as u8;
+        let (from, until) = (st.config.nudge_from_hour, st.config.nudge_until_hour);
+        if from < until {
+            !(from..until).contains(&h)
+        } else {
+            !(h >= from || h < until)
+        }
+    }
+
+    async fn redraw(&mut self) -> Result<()> {
+        let Some(st) = self.state.clone() else {
+            return Ok(());
+        };
+        let back = rect("back_blank", "back", 0, 0, 160, 80, BLACK);
+
+        if !st.config.enabled || self.outside_active_hours(&st) {
+            return self
+                .bar
+                .draw(
+                    vec![rect("front_blank", "front", 0, 0, 72, 16, BLACK), back],
+                    None,
+                )
+                .await;
+        }
+
+        match self.effective_mode(&st) {
+            BusybarMode::Nudging if st.nudge.done == 0 => {
+                let (bg, fg, led) = if self.flash_bright {
+                    (AMBER, BLACK, GOLD)
+                } else {
+                    (BLACK, GOLD, AMBER)
+                };
+                let label = format!("REVIEW 0/{}", st.nudge.target.max(1));
+                self.bar
+                    .draw(
+                        vec![
+                            rect("nudge_bg", "front", 0, 0, 72, 16, bg),
+                            text("nudge_lbl", 36, 8, &label, fg, "center", "bold"),
+                            back,
+                        ],
+                        Some(led),
+                    )
+                    .await
+            }
+            BusybarMode::Nudging => {
+                let target = st.nudge.target.max(1);
+                let fill_w =
+                    ((u64::from(st.nudge.done.min(target)) * 72) / u64::from(target)).max(2) as u32;
+                let label = format!("{}/{target}", st.nudge.done);
+                self.bar
+                    .draw(
+                        vec![
+                            rect("p_bg", "front", 0, 0, 72, 16, BLACK),
+                            text("p_txt", 36, 6, &label, WHITE, "center", "bold"),
+                            rect("p_trk", "front", 0, 13, 72, 3, "#14532DFF"),
+                            rect("p_fil", "front", 0, 13, fill_w, 3, EMERALD),
+                            back,
+                        ],
+                        Some(EMERALD),
+                    )
+                    .await
+            }
+            BusybarMode::Celebrating => {
+                let label = format!("DONE {}/{}", st.nudge.done, st.nudge.target.max(1));
+                self.bar
+                    .draw(
+                        vec![
+                            rect("d_bg", "front", 0, 0, 72, 16, EMERALD),
+                            text("d_lbl", 36, 8, &label, BLACK, "center", "bold"),
+                            back,
+                        ],
+                        Some(EMERALD),
+                    )
+                    .await
+            }
+            BusybarMode::Ambient => {
+                let rem = self.remaining_secs(&st).filter(|&r| r > 0);
+                self.last_wick_h = rem.map(|r| wick_height(r, st.config.nudge_every_mins));
+
+                let mut els = Vec::new();
+                if let Some(word) = self.current_word().cloned() {
+                    let clean_meaning = sanitize_scroll_ascii(&word.meaning);
+                    if self.view == FrontView::Meaning
+                        && clean_meaning.is_ascii()
+                        && clean_meaning.len() > 10
+                    {
+                        let accent = word.language.accent_rgba();
+                        els.push(rect("f_bg", "front", 0, 0, 72, 16, BLACK));
+                        els.push(rect("f_stripe", "front", 0, 0, 1, 16, &accent));
+                        els.push(scrolling_text(
+                            "f_meaning",
+                            3,
+                            2,
+                            if rem.is_some() { 67 } else { 68 },
+                            &clean_meaning,
+                            &accent,
+                        ));
+                    } else {
+                        let asset = self.ensure_png(&word, self.view).await?;
+                        els.push(image("front", &asset));
+                    }
+                } else {
+                    let accent = st.config.language.accent_rgba();
+                    els.push(rect("f_bg", "front", 0, 0, 72, 16, BLACK));
+                    els.push(rect("f_stripe", "front", 0, 0, 1, 16, &accent));
+                    els.push(text(
+                        "f_empty",
+                        36,
+                        8,
+                        "ALL CAUGHT UP",
+                        &accent,
+                        "center",
+                        "small",
+                    ));
+                }
+                if let Some(r) = rem {
+                    append_wick(&mut els, r, st.config.nudge_every_mins);
+                }
+                els.push(back);
+                self.bar.draw(els, None).await
+            }
+        }
+    }
+}
+
+pub fn countdown_color(remaining_secs: i64) -> &'static str {
+    if remaining_secs <= 600 { GOLD } else { SKY }
+}
+
+fn wick_height(remaining_secs: i64, every_mins: u16) -> u32 {
+    let total = i64::from(every_mins.max(1)) * 60;
+    (((remaining_secs.clamp(0, total) as f32) / (total as f32) * 16.0).ceil() as u32).clamp(1, 16)
+}
+
+fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, every_mins: u16) {
+    let fill_h = wick_height(remaining_secs, every_mins);
+    els.push(rect("wick_bg", "front", 71, 0, 1, 16, TRACK));
+    els.push(rect(
+        "wick_fill",
+        "front",
+        71,
+        (16 - fill_h) as i32,
+        1,
+        fill_h,
+        countdown_color(remaining_secs),
+    ));
+}
+
+fn sanitize_scroll_ascii(s: &str) -> String {
+    s.trim()
+        .replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201C}', '\u{201D}'], "\"")
+        .replace(['\u{2013}', '\u{2014}'], "-")
+        .replace('\u{2026}', "...")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn countdown_wick_colors_and_height() {
+        assert_eq!(countdown_color(600), GOLD);
+        assert_eq!(countdown_color(601), SKY);
+        assert_eq!(wick_height(900, 60), 4);
+        assert_eq!(
+            sanitize_scroll_ascii("don\u{2019}t \u{2014} wait\u{2026}"),
+            "don't - wait..."
+        );
+    }
+}
