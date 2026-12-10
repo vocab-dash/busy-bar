@@ -560,7 +560,7 @@ impl Engine {
                         text(
                             "c_time",
                             36,
-                            8,
+                            7,
                             &format_countdown(r),
                             &color,
                             "center",
@@ -618,16 +618,17 @@ impl Engine {
     }
 }
 
-/// Smooth Green → Yellow → Red gradient as remaining time drains from `100%` → `50%` → `0%`.
+/// Smooth Green → Yellow → Red gradient tuned for saturated RGB LED primaries as remaining time
+/// drains from `100%` → `50%` → `0%`.
 pub fn countdown_color(remaining_secs: i64, every_mins: u16) -> String {
     let total = f32::from(every_mins.max(1)) * 60.0;
     let frac = (remaining_secs as f32 / total).clamp(0.0, 1.0);
     let lerp = |a: u8, b: u8, t: f32| -> u8 {
         (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
     };
-    const GREEN: [u8; 3] = [34, 197, 94]; // #22C55E
-    const YELLOW: [u8; 3] = [250, 204, 21]; // #FACC15
-    const RED: [u8; 3] = [239, 68, 68]; // #EF4444
+    const GREEN: [u8; 3] = [0, 230, 64]; // #00E640
+    const YELLOW: [u8; 3] = [255, 208, 0]; // #FFD000
+    const RED: [u8; 3] = [255, 24, 0]; // #FF1800
     let (from, to, t) = if frac >= 0.5 {
         (YELLOW, GREEN, (frac - 0.5) * 2.0)
     } else {
@@ -684,9 +685,9 @@ mod tests {
 
     #[test]
     fn countdown_gradient_and_labels() {
-        assert_eq!(countdown_color(3600, 60), "#22C55EFF");
-        assert_eq!(countdown_color(1800, 60), "#FACC15FF");
-        assert_eq!(countdown_color(0, 60), "#EF4444FF");
+        assert_eq!(countdown_color(3600, 60), "#00E640FF");
+        assert_eq!(countdown_color(1800, 60), "#FFD000FF");
+        assert_eq!(countdown_color(0, 60), "#FF1800FF");
         assert_eq!(format_countdown(147), "02:27");
         assert_eq!(format_countdown(3720), "1h02");
         assert_eq!(wick_height(900, 60), 4);

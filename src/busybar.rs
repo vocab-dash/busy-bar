@@ -141,14 +141,23 @@ impl BusybarClient {
             .iter()
             .filter_map(|e| e.get("id").and_then(Value::as_str).map(String::from))
             .collect();
-        let stale: Vec<String> = self
-            .active_ids
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|id| !new_ids.contains(id))
-            .cloned()
-            .collect();
+        let layout_changed = {
+            let prev = self.active_ids.lock().unwrap();
+            *prev != new_ids
+        };
+
+        let url = self.url("/display/draw");
+        // Firmware v27 merges elements by id and ignores partial `element_ids` deletes, so wipe
+        // our app canvas before drawing whenever the element layout changes (prevents overlap).
+        if layout_changed {
+            let clear_url = format!("{url}?app_id={APP_NAME}");
+            let _ = self
+                .http
+                .delete(&clear_url)
+                .headers(self.auth_headers()?)
+                .send()
+                .await;
+        }
 
         let mut body = json!({
             "application_name": APP_NAME,
@@ -159,7 +168,6 @@ impl BusybarClient {
             body["led_notification_color"] = json!(led);
         }
 
-        let url = self.url("/display/draw");
         let resp = self
             .http
             .post(&url)
@@ -176,15 +184,6 @@ impl BusybarClient {
             );
         }
 
-        if !stale.is_empty() {
-            let _ = self
-                .http
-                .delete(&url)
-                .headers(self.auth_headers()?)
-                .json(&json!({ "application_name": APP_NAME, "element_ids": stale }))
-                .send()
-                .await;
-        }
         *self.active_ids.lock().unwrap() = new_ids;
         Ok(())
     }
@@ -231,15 +230,9 @@ impl BusybarClient {
     }
 
     pub async fn clear_all(&self) {
-        let url = self.url("/display/draw");
+        let url = format!("{}?app_id={APP_NAME}", self.url("/display/draw"));
         if let Ok(h) = self.auth_headers() {
-            let _ = self
-                .http
-                .delete(&url)
-                .headers(h)
-                .json(&json!({ "application_name": APP_NAME }))
-                .send()
-                .await;
+            let _ = self.http.delete(&url).headers(h).send().await;
         }
         self.active_ids.lock().unwrap().clear();
     }
