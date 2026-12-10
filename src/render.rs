@@ -331,6 +331,120 @@ impl LedRenderer {
         }
         encode_rgb_png(&rgb)
     }
+
+    /// Renders a centered status banner (`REVIEW 0/5`, `3/5`, `FINISH 3/5`, `DONE 5/5`, or blank)
+    /// into a 72×16 PNG so EVERY display mode shares the exact same `"front"` element with zero
+    /// layout changes and zero screen flashes.
+    pub fn render_banner_png(
+        &mut self,
+        bg: [u8; 3],
+        fg: [u8; 3],
+        label: &str,
+        progress_bar: Option<([u8; 3], [u8; 3], u32)>,
+    ) -> Result<Vec<u8>> {
+        let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
+        for px in rgb.as_chunks_mut::<3>().0 {
+            *px = bg;
+        }
+        let text_h = if progress_bar.is_some() { 13 } else { FRONT_H };
+
+        if !label.trim().is_empty() {
+            let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+            let candidates: &[f32] = if progress_bar.is_some() {
+                &[11.0, 10.0, 9.0, 8.0]
+            } else {
+                &[12.0, 11.0, 10.0, 9.0, 8.0]
+            };
+            let fit_w = (FRONT_W - 2) as f32;
+            let mut chosen = *candidates.last().unwrap();
+            let mut buf = Buffer::new(&mut self.font_system, Metrics::new(chosen, 16.0));
+            for &size in candidates {
+                let mut trial = Buffer::new(&mut self.font_system, Metrics::new(size, 16.0));
+                trial.set_wrap(Wrap::None);
+                trial.set_size(Some(fit_w), Some(text_h as f32));
+                trial.set_text(label.trim(), &attrs, Shaping::Advanced, Some(Align::Center));
+                trial.shape_until_scroll(&mut self.font_system, false);
+                let line_w = trial
+                    .layout_runs()
+                    .map(|r| r.line_w)
+                    .fold(0.0_f32, f32::max);
+                chosen = size;
+                buf = trial;
+                if line_w <= fit_w - 1.0 {
+                    break;
+                }
+            }
+            let _ = chosen;
+            let mut raw = vec![0.0_f32; FRONT_W * text_h];
+            let mut min_y = text_h;
+            let mut max_y = 0usize;
+            buf.draw(
+                &mut self.font_system,
+                &mut self.swash_cache,
+                Color::rgb(255, 255, 255),
+                |x, y, w, h, color| {
+                    let a = f32::from(color.a()) / 255.0;
+                    if a <= 0.0 {
+                        return;
+                    }
+                    for dy in 0..h as i32 {
+                        let py = y + dy;
+                        if !(0..text_h as i32).contains(&py) {
+                            continue;
+                        }
+                        for dx in 0..w as i32 {
+                            let px = x + dx + 1;
+                            if !(0..FRONT_W as i32).contains(&px) {
+                                continue;
+                            }
+                            let (ux, uy) = (px as usize, py as usize);
+                            let slot = &mut raw[uy * FRONT_W + ux];
+                            *slot = (*slot + a * (1.0 - *slot)).min(1.0);
+                            if a > 0.15 {
+                                min_y = min_y.min(uy);
+                                max_y = max_y.max(uy);
+                            }
+                        }
+                    }
+                },
+            );
+            let shift = if min_y <= max_y {
+                let max_top = text_h.saturating_sub(max_y - min_y + 1) as isize;
+                (max_top / 2) - min_y as isize
+            } else {
+                0
+            };
+            for y in 0..text_h {
+                let ny = y as isize + shift;
+                if !(0..text_h as isize).contains(&ny) {
+                    continue;
+                }
+                for x in 0..FRONT_W {
+                    let cov = raw[y * FRONT_W + x];
+                    if cov > 0.15 {
+                        let a = cov.powf(0.85).clamp(0.0, 1.0);
+                        let off = (ny as usize * FRONT_W + x) * 3;
+                        for c in 0..3 {
+                            let blended = f32::from(bg[c]) * (1.0 - a) + f32::from(fg[c]) * a;
+                            rgb[off + c] = blended.round() as u8;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((track, fill, fill_w)) = progress_bar {
+            let clamped = (fill_w as usize).min(FRONT_W);
+            for y in 13..FRONT_H {
+                for x in 0..FRONT_W {
+                    let off = (y * FRONT_W + x) * 3;
+                    rgb[off..off + 3].copy_from_slice(if x < clamped { &fill } else { &track });
+                }
+            }
+        }
+
+        encode_rgb_png(&rgb)
+    }
 }
 
 fn paint_left_accent(rgb: &mut [u8], accent: [u8; 3]) {

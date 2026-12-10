@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 
 use crate::audio::ogg_opus_to_wav;
-use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text, text};
+use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text};
 use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord, Language};
 use crate::render::{FrontView, LedRenderer, WickPixels};
 use crate::server::VocabDashClient;
@@ -18,15 +18,24 @@ const DONE_CHIME: &str = "sounds/calendar_reminder_ends.snd";
 const STALL_AFTER: Duration = Duration::from_secs(120);
 const SNOOZE_MINS: u16 = 5;
 const MAX_SNOOZES: u8 = 3;
+/// Physical mode switch position for the Apps switcher (`0=BUSY, 1=CUSTOM, 2=OFF, 3=APPS, 4=SETTINGS`).
+const APPS_SWITCH_POS: u32 = 3;
 const BLACK: &str = "#000000FF";
 const TRANSPARENT: &str = "#00000000";
-const WHITE: &str = "#FFF7EDFF";
 const AMBER: &str = "#F59E0BFF";
 const GOLD: &str = "#FCD34DFF";
 const RED: &str = "#FF1800FF";
 const ORANGE_RED: &str = "#FF5500FF";
-const DARK_RED: &str = "#450A0AFF";
 const EMERALD: &str = "#10B981FF";
+
+const RGB_BLACK: [u8; 3] = [0, 0, 0];
+const RGB_WHITE: [u8; 3] = [255, 247, 237];
+const RGB_AMBER: [u8; 3] = [245, 158, 11];
+const RGB_GOLD: [u8; 3] = [252, 211, 77];
+const RGB_RED: [u8; 3] = [255, 24, 0];
+const RGB_DARK_RED: [u8; 3] = [69, 10, 10];
+const RGB_EMERALD: [u8; 3] = [16, 185, 129];
+const RGB_DARK_EMERALD: [u8; 3] = [20, 83, 45];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -50,6 +59,8 @@ pub struct Engine {
     last_countdown_sec: Option<i64>,
     last_wick_state: Option<WickPixels>,
     yielded: bool,
+    switch_pos: Option<u32>,
+    in_other_app: bool,
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
     last_review_progress: Option<(u32, Instant)>,
@@ -79,7 +90,9 @@ impl Engine {
             show_countdown_text: false,
             last_countdown_sec: None,
             last_wick_state: None,
-            yielded: false,
+            yielded: true,
+            switch_pos: None,
+            in_other_app: false,
             flash_bright: true,
             last_nudge_chime: None,
             last_review_progress: None,
@@ -118,6 +131,11 @@ impl Engine {
 
     pub fn is_yielded(&self) -> bool {
         self.yielded
+    }
+
+    pub async fn init_switch_pos(&mut self) {
+        self.switch_pos = self.bar.fetch_switch_pos().await;
+        tracing::info!(switch_pos = ?self.switch_pos, "initial BUSY Bar switch position (yielded until Apps + Start hold)");
     }
 
     fn server_now(&self) -> DateTime<Utc> {
@@ -230,11 +248,6 @@ impl Engine {
             self.snooze_count = 0;
         }
 
-        if entering_alarm {
-            // A newly due review nudge resumes the display even if previously yielded.
-            self.yielded = false;
-        }
-
         self.state = Some(next);
         if self.yielded {
             return Ok(());
@@ -322,30 +335,41 @@ impl Engine {
                     tracing::info!("Back pressed; yielding display to BUSY Bar");
                     self.yielded = true;
                     self.show_countdown_text = false;
+                    self.in_other_app = false;
                     self.bar.clear_all().await;
+                } else {
+                    self.in_other_app = false;
                 }
                 return Ok(());
             }
             InputEvent::SwitchMode(pos) => {
                 // 0 = BUSY, 1 = CUSTOM, 2 = OFF, 3 = APPS, 4 = SETTINGS
-                if pos >= 2 {
-                    if !self.yielded {
-                        tracing::info!(pos, "mode switch moved away; yielding display");
-                        self.yielded = true;
-                        self.show_countdown_text = false;
-                        self.bar.clear_all().await;
-                    }
-                } else if self.yielded {
-                    tracing::info!(pos, "mode switch returned; resuming display");
-                    self.yielded = false;
-                    self.redraw().await?;
+                self.switch_pos = Some(pos);
+                self.in_other_app = false;
+                if pos != APPS_SWITCH_POS && !self.yielded {
+                    tracing::info!(pos, "mode switch left Apps; yielding display");
+                    self.yielded = true;
+                    self.show_countdown_text = false;
+                    self.bar.clear_all().await;
                 }
                 return Ok(());
             }
+            InputEvent::WheelClick if self.yielded && self.switch_pos == Some(APPS_SWITCH_POS) => {
+                self.in_other_app = true;
+                return Ok(());
+            }
             InputEvent::ButtonLong if self.yielded => {
-                tracing::info!("Start held while yielded; resuming display");
-                self.yielded = false;
-                return self.redraw().await;
+                if self.switch_pos == Some(APPS_SWITCH_POS) && !self.in_other_app {
+                    tracing::info!("Start held on Apps switcher; launching Vocab Dash display");
+                    self.yielded = false;
+                    return self.redraw().await;
+                }
+                tracing::info!(
+                    switch_pos = ?self.switch_pos,
+                    in_other_app = self.in_other_app,
+                    "Start held while yielded outside Apps switcher; ignoring"
+                );
+                return Ok(());
             }
             _ if self.yielded => return Ok(()),
             _ => {}
@@ -663,143 +687,151 @@ impl Engine {
             return Ok(());
         };
         let back = rect("back_blank", "back", 0, 0, 160, 80, BLACK);
+        let blank_overlay = scrolling_text("overlay_text", 3, 2, 67, " ", TRANSPARENT);
 
-        if !st.config.enabled || self.outside_active_hours(&st) {
-            return self
-                .bar
-                .draw(
-                    vec![rect("front_blank", "front", 0, 0, 72, 16, BLACK), back],
-                    None,
-                )
-                .await;
-        }
-
-        match self.effective_mode(&st) {
-            BusybarMode::Nudging if st.nudge.done == 0 => {
-                let (bg, fg, led) = if self.flash_bright {
-                    (AMBER, BLACK, GOLD)
-                } else {
-                    (BLACK, GOLD, AMBER)
-                };
-                let label = format!("REVIEW 0/{}", st.nudge.target.max(1));
-                self.bar
-                    .draw(
-                        vec![
-                            rect("nudge_bg", "front", 0, 0, 72, 16, bg),
-                            text("nudge_lbl", 36, 8, &label, fg, "center", "bold"),
-                            back,
-                        ],
+        // Every mode renders into the exact same `["front", "overlay_text", "back_blank"]` layout
+        // so `BusybarClient::draw` updates in place with zero `DELETE` and zero screen flash.
+        let (slot, overlay, led): (&'static str, _, Option<&str>) = if !st.config.enabled
+            || self.outside_active_hours(&st)
+        {
+            let png = self
+                .renderer
+                .render_banner_png(RGB_BLACK, RGB_BLACK, "", None)?;
+            (
+                self.upload_live_front_png(&png).await?,
+                blank_overlay,
+                Some(BLACK),
+            )
+        } else {
+            match self.effective_mode(&st) {
+                BusybarMode::Nudging if st.nudge.done == 0 => {
+                    let (bg, fg, led) = if self.flash_bright {
+                        (RGB_AMBER, RGB_BLACK, GOLD)
+                    } else {
+                        (RGB_BLACK, RGB_GOLD, AMBER)
+                    };
+                    let label = format!("REVIEW 0/{}", st.nudge.target.max(1));
+                    let png = self.renderer.render_banner_png(bg, fg, &label, None)?;
+                    (
+                        self.upload_live_front_png(&png).await?,
+                        blank_overlay,
                         Some(led),
                     )
-                    .await
-            }
-            BusybarMode::Nudging => {
-                let target = st.nudge.target.max(1);
-                let fill_w =
-                    ((u64::from(st.nudge.done.min(target)) * 72) / u64::from(target)).max(2) as u32;
-                if self.is_stalled_mid_session() {
-                    let (bg, fg, trk, fil, led) = if self.flash_bright {
-                        (RED, BLACK, DARK_RED, BLACK, RED)
-                    } else {
-                        (BLACK, RED, DARK_RED, RED, ORANGE_RED)
-                    };
-                    let label = format!("FINISH {}/{target}", st.nudge.done);
-                    return self
-                        .bar
-                        .draw(
-                            vec![
-                                rect("mad_bg", "front", 0, 0, 72, 16, bg),
-                                text("mad_txt", 36, 6, &label, fg, "center", "bold"),
-                                rect("mad_trk", "front", 0, 13, 72, 3, trk),
-                                rect("mad_fil", "front", 0, 13, fill_w, 3, fil),
-                                back,
-                            ],
-                            Some(led),
-                        )
-                        .await;
                 }
-                let label = format!("{}/{target}", st.nudge.done);
-                self.bar
-                    .draw(
-                        vec![
-                            rect("p_bg", "front", 0, 0, 72, 16, BLACK),
-                            text("p_txt", 36, 6, &label, WHITE, "center", "bold"),
-                            rect("p_trk", "front", 0, 13, 72, 3, "#14532DFF"),
-                            rect("p_fil", "front", 0, 13, fill_w, 3, EMERALD),
-                            back,
-                        ],
-                        Some(EMERALD),
-                    )
-                    .await
-            }
-            BusybarMode::Celebrating => {
-                let label = format!("DONE {}/{}", st.nudge.done, st.nudge.target.max(1));
-                self.bar
-                    .draw(
-                        vec![
-                            rect("d_bg", "front", 0, 0, 72, 16, EMERALD),
-                            text("d_lbl", 36, 8, &label, BLACK, "center", "bold"),
-                            back,
-                        ],
-                        Some(EMERALD),
-                    )
-                    .await
-            }
-            BusybarMode::Ambient => {
-                let rem = self.remaining_secs(&st).filter(|&r| r > 0);
-                let span_secs = countdown_span_secs(&st);
-                let wick_px = rem.map(|r| compute_wick(r, span_secs));
-                self.last_wick_state = wick_px;
-
-                let blank_overlay = scrolling_text("overlay_text", 3, 2, 67, " ", TRANSPARENT);
-                let (slot, overlay) = if self.show_countdown_text
-                    && let Some(r) = rem
-                    && let Some(wp) = wick_px
-                {
-                    let png = self.renderer.render_countdown_png(
-                        st.config.language,
-                        &format_countdown(r),
-                        wp.fill_rgb,
-                        wp,
-                    )?;
-                    (self.upload_live_front_png(&png).await?, blank_overlay)
-                } else if let Some(word) = self.current_word().cloned() {
-                    let clean_meaning = sanitize_scroll_ascii(&word.meaning);
-                    if self.view == FrontView::Meaning
-                        && clean_meaning.is_ascii()
-                        && clean_meaning.len() > 10
-                    {
-                        let accent = word.language.accent_rgba();
-                        let slot = self.render_chrome_png_slot(word.language, wick_px).await?;
-                        let overlay = scrolling_text(
-                            "overlay_text",
-                            3,
-                            2,
-                            if rem.is_some() { 67 } else { 68 },
-                            &clean_meaning,
-                            &accent,
-                        );
-                        (slot, overlay)
+                BusybarMode::Nudging => {
+                    let target = st.nudge.target.max(1);
+                    let fill_w = ((u64::from(st.nudge.done.min(target)) * 72) / u64::from(target))
+                        .max(2) as u32;
+                    let (bg, fg, trk, fil, label, led) = if self.is_stalled_mid_session() {
+                        let (bg, fg, fil, led) = if self.flash_bright {
+                            (RGB_RED, RGB_BLACK, RGB_BLACK, RED)
+                        } else {
+                            (RGB_BLACK, RGB_RED, RGB_RED, ORANGE_RED)
+                        };
+                        (
+                            bg,
+                            fg,
+                            RGB_DARK_RED,
+                            fil,
+                            format!("FINISH {}/{target}", st.nudge.done),
+                            led,
+                        )
                     } else {
-                        let slot = self.render_word_png_slot(&word, self.view, wick_px).await?;
-                        (slot, blank_overlay)
-                    }
-                } else {
-                    let png = self.renderer.render_front_png(
-                        st.config.language,
-                        "",
-                        "",
-                        "ALL CAUGHT UP",
-                        FrontView::Meaning,
-                        wick_px,
+                        (
+                            RGB_BLACK,
+                            RGB_WHITE,
+                            RGB_DARK_EMERALD,
+                            RGB_EMERALD,
+                            format!("{}/{target}", st.nudge.done),
+                            EMERALD,
+                        )
+                    };
+                    let png = self.renderer.render_banner_png(
+                        bg,
+                        fg,
+                        &label,
+                        Some((trk, fil, fill_w)),
                     )?;
-                    (self.upload_live_front_png(&png).await?, blank_overlay)
-                };
-                self.bar
-                    .draw(vec![image("front", slot), overlay, back], None)
-                    .await
+                    (
+                        self.upload_live_front_png(&png).await?,
+                        blank_overlay,
+                        Some(led),
+                    )
+                }
+                BusybarMode::Celebrating => {
+                    let label = format!("DONE {}/{}", st.nudge.done, st.nudge.target.max(1));
+                    let png =
+                        self.renderer
+                            .render_banner_png(RGB_EMERALD, RGB_BLACK, &label, None)?;
+                    (
+                        self.upload_live_front_png(&png).await?,
+                        blank_overlay,
+                        Some(EMERALD),
+                    )
+                }
+                BusybarMode::Ambient => {
+                    let rem = self.remaining_secs(&st).filter(|&r| r > 0);
+                    let span_secs = countdown_span_secs(&st);
+                    let wick_px = rem.map(|r| compute_wick(r, span_secs));
+                    self.last_wick_state = wick_px;
+
+                    if self.show_countdown_text
+                        && let Some(r) = rem
+                        && let Some(wp) = wick_px
+                    {
+                        let png = self.renderer.render_countdown_png(
+                            st.config.language,
+                            &format_countdown(r),
+                            wp.fill_rgb,
+                            wp,
+                        )?;
+                        (
+                            self.upload_live_front_png(&png).await?,
+                            blank_overlay,
+                            Some(BLACK),
+                        )
+                    } else if let Some(word) = self.current_word().cloned() {
+                        let clean_meaning = sanitize_scroll_ascii(&word.meaning);
+                        if self.view == FrontView::Meaning
+                            && clean_meaning.is_ascii()
+                            && clean_meaning.len() > 10
+                        {
+                            let accent = word.language.accent_rgba();
+                            let slot = self.render_chrome_png_slot(word.language, wick_px).await?;
+                            let overlay = scrolling_text(
+                                "overlay_text",
+                                3,
+                                2,
+                                if rem.is_some() { 67 } else { 68 },
+                                &clean_meaning,
+                                &accent,
+                            );
+                            (slot, overlay, Some(BLACK))
+                        } else {
+                            let slot = self.render_word_png_slot(&word, self.view, wick_px).await?;
+                            (slot, blank_overlay, Some(BLACK))
+                        }
+                    } else {
+                        let png = self.renderer.render_front_png(
+                            st.config.language,
+                            "",
+                            "",
+                            "ALL CAUGHT UP",
+                            FrontView::Meaning,
+                            wick_px,
+                        )?;
+                        (
+                            self.upload_live_front_png(&png).await?,
+                            blank_overlay,
+                            Some(BLACK),
+                        )
+                    }
+                }
             }
-        }
+        };
+        self.bar
+            .draw(vec![image("front", slot), overlay, back], led)
+            .await
     }
 }
 

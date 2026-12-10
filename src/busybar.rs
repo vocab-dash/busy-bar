@@ -66,7 +66,6 @@ pub struct BusybarClient {
     api_token: Option<String>,
     http: reqwest::Client,
     uploaded: Mutex<HashSet<String>>,
-    active_ids: Mutex<Vec<String>>,
 }
 
 impl BusybarClient {
@@ -81,7 +80,6 @@ impl BusybarClient {
             api_token,
             http,
             uploaded: Mutex::new(HashSet::new()),
-            active_ids: Mutex::new(Vec::new()),
         })
     }
 
@@ -150,28 +148,7 @@ impl BusybarClient {
     }
 
     pub async fn draw(&self, elements: Vec<Value>, led_color: Option<&str>) -> Result<()> {
-        let new_ids: Vec<String> = elements
-            .iter()
-            .filter_map(|e| e.get("id").and_then(Value::as_str).map(String::from))
-            .collect();
-        let layout_changed = {
-            let prev = self.active_ids.lock().unwrap();
-            *prev != new_ids
-        };
-
         let url = self.url("/display/draw");
-        // Firmware v27 merges elements by id and ignores partial `element_ids` deletes, so wipe
-        // our app canvas before drawing whenever the element layout changes (prevents overlap).
-        if layout_changed {
-            let clear_url = format!("{url}?app_id={APP_NAME}");
-            let _ = self
-                .http
-                .delete(&clear_url)
-                .headers(self.auth_headers()?)
-                .send()
-                .await;
-        }
-
         let mut body = json!({
             "application_name": APP_NAME,
             "priority": DRAW_PRIORITY,
@@ -196,9 +173,30 @@ impl BusybarClient {
                 resp.text().await.unwrap_or_default()
             );
         }
-
-        *self.active_ids.lock().unwrap() = new_ids;
         Ok(())
+    }
+
+    /// Best-effort query of the current physical mode switch position on startup.
+    /// `0 = BUSY, 1 = CUSTOM, 2 = OFF, 3 = APPS, 4 = SETTINGS`.
+    pub async fn fetch_switch_pos(&self) -> Option<u32> {
+        let headers = self.auth_headers().ok()?;
+        for suffix in ["/input/switch", "/status"] {
+            let url = self.url(suffix);
+            let Ok(resp) = self.http.get(&url).headers(headers.clone()).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<Value>().await else {
+                continue;
+            };
+            tracing::info!(endpoint = suffix, body = %val, "queried BUSY Bar status");
+            if let Some(pos) = extract_switch_pos(&val) {
+                return Some(pos);
+            }
+        }
+        None
     }
 
     pub fn invalidate_asset(&self, name: &str) {
@@ -248,7 +246,6 @@ impl BusybarClient {
         if let Ok(h) = self.auth_headers() {
             let _ = self.http.delete(&url).headers(h).send().await;
         }
-        self.active_ids.lock().unwrap().clear();
     }
 
     pub fn spawn_ws_listener(&self, tx: mpsc::Sender<InputEvent>) {
@@ -530,19 +527,41 @@ pub fn parse_ws_input(raw: &str) -> Option<InputEvent> {
     }
 }
 
+fn extract_switch_pos(v: &Value) -> Option<u32> {
+    let parse_val = |x: &Value| -> Option<u32> {
+        if let Some(n) = x.as_u64() {
+            return Some(n as u32);
+        }
+        match x.as_str()?.to_ascii_lowercase().as_str() {
+            "busy" => Some(0),
+            "custom" => Some(1),
+            "off" => Some(2),
+            "apps" => Some(3),
+            "settings" => Some(4),
+            _ => None,
+        }
+    };
+    for key in ["position", "switch", "switch_position", "mode"] {
+        if let Some(p) = v.get(key).and_then(parse_val) {
+            return Some(p);
+        }
+    }
+    if let Some(sys) = v.get("system").or_else(|| v.get("input")) {
+        for key in ["position", "switch", "switch_position", "mode"] {
+            if let Some(p) = sys.get(key).and_then(parse_val) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 pub fn rect(id: &str, display: &str, x: i32, y: i32, w: u32, h: u32, color: &str) -> Value {
     json!({
         "id": id, "display": display, "type": "rectangle",
         "x": x, "y": y, "align": "top_left",
         "width": w, "height": h, "radius": 0,
         "fill": "solid", "fill_colors": [color], "border_width": 0
-    })
-}
-
-pub fn text(id: &str, x: i32, y: i32, s: &str, color: &str, align: &str, font: &str) -> Value {
-    json!({
-        "id": id, "display": "front", "type": "text",
-        "x": x, "y": y, "align": align, "text": s, "font": font, "color": color
     })
 }
 

@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
 
     let mut engine = Engine::new(server, bar, opts);
     engine.clear_display().await;
+    engine.init_switch_pos().await;
     if let Err(e) = engine.sync_state().await {
         tracing::warn!("initial sync failed (will retry): {e:#}");
     }
