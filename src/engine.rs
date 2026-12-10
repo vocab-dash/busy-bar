@@ -17,6 +17,8 @@ use crate::server::VocabDashClient;
 const NUDGE_CHIME: &str = "sounds/calendar_event_starts.snd";
 const DONE_CHIME: &str = "sounds/calendar_reminder_ends.snd";
 const STALL_AFTER: Duration = Duration::from_secs(120);
+const SNOOZE_MINS: u16 = 5;
+const MAX_SNOOZES: u8 = 3;
 const BLACK: &str = "#000000FF";
 const WHITE: &str = "#FFF7EDFF";
 const AMBER: &str = "#F59E0BFF";
@@ -52,6 +54,7 @@ pub struct Engine {
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
     last_review_progress: Option<(u32, Instant)>,
+    snooze_count: u8,
     celebrated_at: Option<DateTime<Utc>>,
     celebration_started: Option<Instant>,
     celebration_dismissed: bool,
@@ -80,6 +83,7 @@ impl Engine {
             flash_bright: true,
             last_nudge_chime: None,
             last_review_progress: None,
+            snooze_count: 0,
             celebrated_at: None,
             celebration_started: None,
             celebration_dismissed: false,
@@ -216,9 +220,13 @@ impl Engine {
             self.celebrated_at = next.nudge.completed_at;
             self.celebration_started = Some(Instant::now());
             self.celebration_dismissed = false;
+            self.snooze_count = 0;
         } else if next.mode != BusybarMode::Celebrating {
             self.celebration_started = None;
             self.celebration_dismissed = false;
+        }
+        if next.nudge.due_count == 0 {
+            self.snooze_count = 0;
         }
 
         if entering_alarm {
@@ -287,7 +295,8 @@ impl Engine {
         {
             return self.step_word(1).await;
         }
-        let wick_state = rem.map(|r| compute_wick(r, st.config.nudge_every_mins));
+        let span_secs = countdown_span_secs(&st);
+        let wick_state = rem.map(|r| compute_wick(r, span_secs));
         if wick_state != self.last_wick_state {
             self.last_wick_state = wick_state;
             self.redraw().await?;
@@ -348,7 +357,11 @@ impl Engine {
         if mode == BusybarMode::Celebrating {
             if matches!(
                 ev,
-                InputEvent::WheelHoldEnd | InputEvent::WheelPress | InputEvent::WheelRelease
+                InputEvent::WheelHoldEnd
+                    | InputEvent::WheelPress
+                    | InputEvent::WheelRelease
+                    | InputEvent::ButtonPress
+                    | InputEvent::ButtonRelease
             ) {
                 return Ok(());
             }
@@ -371,8 +384,7 @@ impl Engine {
                 self.redraw().await?;
             }
             InputEvent::WheelHoldStart if mode == BusybarMode::Nudging => {
-                let next = self.server.snooze_nudge(15).await?;
-                self.apply_state(next).await?;
+                self.try_snooze().await?;
             }
             InputEvent::WheelHoldStart => {
                 if let Some(r) = self.remaining_secs(&st).filter(|&r| r > 0) {
@@ -406,8 +418,7 @@ impl Engine {
                 }
             },
             InputEvent::ButtonLong if mode == BusybarMode::Nudging => {
-                let next = self.server.snooze_nudge(15).await?;
-                self.apply_state(next).await?;
+                self.try_snooze().await?;
             }
             InputEvent::ButtonLong => {
                 self.show_countdown_text = false;
@@ -416,10 +427,35 @@ impl Engine {
             }
             InputEvent::Back
             | InputEvent::SwitchMode(_)
+            | InputEvent::ButtonPress
+            | InputEvent::ButtonRelease
             | InputEvent::WheelPress
             | InputEvent::WheelRelease => {}
         }
         Ok(())
+    }
+
+    async fn try_snooze(&mut self) -> Result<()> {
+        if self.snooze_count >= MAX_SNOOZES {
+            tracing::info!(
+                snooze_count = self.snooze_count,
+                max = MAX_SNOOZES,
+                "max snoozes reached; refusing snooze"
+            );
+            if self.opts.nudge_sound {
+                let _ = self.bar.play_stock_audio(NUDGE_CHIME).await;
+            }
+            return Ok(());
+        }
+        self.snooze_count += 1;
+        tracing::info!(
+            snooze = self.snooze_count,
+            max = MAX_SNOOZES,
+            mins = SNOOZE_MINS,
+            "snoozing nudge"
+        );
+        let next = self.server.snooze_nudge(SNOOZE_MINS).await?;
+        self.apply_state(next).await
     }
 
     pub async fn step_delta(&mut self, delta: isize) -> Result<()> {
@@ -656,12 +692,13 @@ impl Engine {
             }
             BusybarMode::Ambient => {
                 let rem = self.remaining_secs(&st).filter(|&r| r > 0);
-                self.last_wick_state = rem.map(|r| compute_wick(r, st.config.nudge_every_mins));
+                let span_secs = countdown_span_secs(&st);
+                self.last_wick_state = rem.map(|r| compute_wick(r, span_secs));
 
                 if self.show_countdown_text
                     && let Some(r) = rem
                 {
-                    let color = countdown_color(r, st.config.nudge_every_mins);
+                    let color = countdown_color(r, span_secs);
                     let font = if r >= 3600 { "bold" } else { "large" };
                     let mut els = vec![
                         rect("c_bg", "front", 0, 0, 72, 16, BLACK),
@@ -684,7 +721,7 @@ impl Engine {
                             font,
                         ),
                     ];
-                    append_wick(&mut els, r, st.config.nudge_every_mins);
+                    append_wick(&mut els, r, span_secs);
                     els.push(back);
                     return self.bar.draw(els, None).await;
                 }
@@ -726,7 +763,7 @@ impl Engine {
                     ));
                 }
                 if let Some(r) = rem {
-                    append_wick(&mut els, r, st.config.nudge_every_mins);
+                    append_wick(&mut els, r, span_secs);
                 }
                 els.push(back);
                 self.bar.draw(els, None).await
@@ -742,11 +779,18 @@ struct WickVisual {
     tip_color: Option<String>,
 }
 
+fn countdown_span_secs(st: &BusybarState) -> f32 {
+    if st.nudge.snoozed_until.is_some() {
+        f32::from(SNOOZE_MINS) * 60.0
+    } else {
+        f32::from(st.config.nudge_every_mins.max(1)) * 60.0
+    }
+}
+
 /// Smooth Green → Yellow → Red RGB triplet tuned for saturated RGB LED primaries as remaining time
 /// drains from `100%` → `50%` → `0%`.
-fn countdown_rgb(remaining_secs: i64, every_mins: u16) -> [u8; 3] {
-    let total = f32::from(every_mins.max(1)) * 60.0;
-    let frac = (remaining_secs as f32 / total).clamp(0.0, 1.0);
+fn countdown_rgb(remaining_secs: i64, span_secs: f32) -> [u8; 3] {
+    let frac = (remaining_secs as f32 / span_secs.max(1.0)).clamp(0.0, 1.0);
     let lerp = |a: u8, b: u8, t: f32| -> u8 {
         (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
     };
@@ -769,8 +813,8 @@ fn rgba_hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02X}{g:02X}{b:02X}FF")
 }
 
-pub fn countdown_color(remaining_secs: i64, every_mins: u16) -> String {
-    rgba_hex(countdown_rgb(remaining_secs, every_mins))
+pub fn countdown_color(remaining_secs: i64, span_secs: f32) -> String {
+    rgba_hex(countdown_rgb(remaining_secs, span_secs))
 }
 
 pub fn format_countdown(remaining_secs: i64) -> String {
@@ -782,10 +826,9 @@ pub fn format_countdown(remaining_secs: i64) -> String {
     }
 }
 
-fn compute_wick(remaining_secs: i64, every_mins: u16) -> WickVisual {
-    let total = f32::from(every_mins.max(1)) * 60.0;
-    let exact_h = ((remaining_secs as f32) / total).clamp(0.0, 1.0) * 16.0;
-    let rgb = countdown_rgb(remaining_secs, every_mins);
+fn compute_wick(remaining_secs: i64, span_secs: f32) -> WickVisual {
+    let exact_h = ((remaining_secs as f32) / span_secs.max(1.0)).clamp(0.0, 1.0) * 16.0;
+    let rgb = countdown_rgb(remaining_secs, span_secs);
     let full_h = (exact_h.floor() as u32).min(16);
     let frac = exact_h - (full_h as f32);
     // Gamma-curved sub-pixel brightness for the single transitioning LED above `full_h`
@@ -817,8 +860,8 @@ fn compute_wick(remaining_secs: i64, every_mins: u16) -> WickVisual {
     }
 }
 
-fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, every_mins: u16) {
-    let w = compute_wick(remaining_secs, every_mins);
+fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, span_secs: f32) {
+    let w = compute_wick(remaining_secs, span_secs);
     let tip_h = u32::from(w.tip_color.is_some());
     let empty_h = 16u32.saturating_sub(w.full_h + tip_h);
     if empty_h > 0 {
@@ -854,12 +897,12 @@ mod tests {
 
     #[test]
     fn countdown_gradient_and_subpixel_wick() {
-        assert_eq!(countdown_color(3600, 60), "#00E640FF");
-        assert_eq!(countdown_color(1800, 60), "#FFD000FF");
-        assert_eq!(countdown_color(0, 60), "#FF1800FF");
+        assert_eq!(countdown_color(3600, 3600.0), "#00E640FF");
+        assert_eq!(countdown_color(1800, 3600.0), "#FFD000FF");
+        assert_eq!(countdown_color(0, 3600.0), "#FF1800FF");
         assert_eq!(format_countdown(147), "02:27");
         assert_eq!(format_countdown(3720), "1h02");
-        let mid = compute_wick(1012, 60); // 4.5 LEDs -> 4 full + 1 dimmed tip
+        let mid = compute_wick(1012, 3600.0); // 4.5 LEDs -> 4 full + 1 dimmed tip
         assert_eq!(mid.full_h, 4);
         assert!(mid.tip_color.is_some());
         assert_eq!(

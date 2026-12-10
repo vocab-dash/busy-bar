@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
@@ -45,6 +45,8 @@ impl Transport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
+    ButtonPress,
+    ButtonRelease,
     ButtonShort,
     ButtonLong,
     Back,
@@ -274,7 +276,7 @@ async fn listen_ws(ws_url: &str, headers: &HeaderMap, tx: &mpsc::Sender<InputEve
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
     ws.send(Message::Text(r#"{"enable": true}"#.into())).await?;
     tracing::info!("connected to BUSY Bar WebSocket at {ws_url}");
-    let mut tracker = ButtonTracker::default();
+    let mut tracker = ButtonTracker;
     while let Some(msg) = ws.next().await {
         match msg? {
             Message::Binary(bytes) => {
@@ -283,7 +285,7 @@ async fn listen_ws(ws_url: &str, headers: &HeaderMap, tx: &mpsc::Sender<InputEve
                     tracing::debug!(len = bytes.len(), "WS binary frame without input events");
                 }
                 for raw_ev in inputs {
-                    if let Some(ev) = tracker.map(raw_ev, Instant::now()) {
+                    if let Some(ev) = tracker.map(raw_ev) {
                         tracing::info!(?ev, "received BUSY Bar hardware input");
                         if tx.send(ev).await.is_err() {
                             return Ok(());
@@ -315,12 +317,10 @@ enum RawPbInput {
 }
 
 #[derive(Default)]
-struct ButtonTracker {
-    pressed_at: Option<(u32, Instant)>,
-}
+struct ButtonTracker;
 
 impl ButtonTracker {
-    fn map(&mut self, raw: RawPbInput, now: Instant) -> Option<InputEvent> {
+    fn map(&mut self, raw: RawPbInput) -> Option<InputEvent> {
         match raw {
             RawPbInput::Encoder(delta) if delta > 0 => Some(InputEvent::WheelNext),
             RawPbInput::Encoder(delta) if delta < 0 => Some(InputEvent::WheelPrev),
@@ -339,32 +339,14 @@ impl ButtonTracker {
                 released: true,
             } => Some(InputEvent::Back),
             RawPbInput::Button {
-                button: 1,
+                button: 2,
                 released: false,
-            } => None,
+            } => Some(InputEvent::ButtonPress),
             RawPbInput::Button {
-                button,
-                released: false,
-            } => {
-                self.pressed_at = Some((button, now));
-                None
-            }
-            RawPbInput::Button {
-                button,
+                button: 2,
                 released: true,
-            } => {
-                let held = self
-                    .pressed_at
-                    .take()
-                    .filter(|(b, _)| *b == button)
-                    .map(|(_, t)| now.duration_since(t))
-                    .unwrap_or_default();
-                match button {
-                    2 if held >= Duration::from_millis(600) => Some(InputEvent::ButtonLong),
-                    2 => Some(InputEvent::ButtonShort), // START
-                    _ => None,
-                }
-            }
+            } => Some(InputEvent::ButtonRelease),
+            RawPbInput::Button { .. } => None,
         }
     }
 }
@@ -617,57 +599,41 @@ mod tests {
             }]
         );
 
-        let mut tracker = ButtonTracker::default();
-        let t0 = Instant::now();
+        let mut tracker = ButtonTracker;
         assert_eq!(
-            tracker.map(
-                RawPbInput::Button {
-                    button: 0,
-                    released: false
-                },
-                t0
-            ),
+            tracker.map(RawPbInput::Button {
+                button: 0,
+                released: false
+            }),
             Some(InputEvent::WheelPress)
         );
         assert_eq!(
-            tracker.map(
-                RawPbInput::Button {
-                    button: 0,
-                    released: true
-                },
-                t0 + Duration::from_millis(700)
-            ),
+            tracker.map(RawPbInput::Button {
+                button: 0,
+                released: true
+            }),
             Some(InputEvent::WheelRelease)
         );
         assert_eq!(
-            tracker.map(
-                RawPbInput::Button {
-                    button: 1,
-                    released: true
-                },
-                t0
-            ),
+            tracker.map(RawPbInput::Button {
+                button: 1,
+                released: true
+            }),
             Some(InputEvent::Back)
         );
         assert_eq!(
-            tracker.map(
-                RawPbInput::Button {
-                    button: 2,
-                    released: false
-                },
-                t0
-            ),
-            None
+            tracker.map(RawPbInput::Button {
+                button: 2,
+                released: false
+            }),
+            Some(InputEvent::ButtonPress)
         );
         assert_eq!(
-            tracker.map(
-                RawPbInput::Button {
-                    button: 2,
-                    released: true
-                },
-                t0 + Duration::from_millis(700)
-            ),
-            Some(InputEvent::ButtonLong)
+            tracker.map(RawPbInput::Button {
+                button: 2,
+                released: true
+            }),
+            Some(InputEvent::ButtonRelease)
         );
     }
 }

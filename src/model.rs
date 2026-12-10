@@ -121,6 +121,8 @@ pub struct BusybarNudgeState {
     #[serde(default)]
     pub next_nudge_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub due_count: u32,

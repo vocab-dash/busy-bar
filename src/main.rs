@@ -106,6 +106,11 @@ async fn main() -> Result<()> {
     let ok_hold_timer = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(ok_hold_timer);
 
+    let mut btn_pressed = false;
+    let mut btn_holding = false;
+    let btn_hold_timer = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(btn_hold_timer);
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -141,6 +146,21 @@ async fn main() -> Result<()> {
                         tracing::warn!("input {mapped:?} failed: {e:#}");
                     }
                 }
+                InputEvent::ButtonPress => {
+                    btn_pressed = true;
+                    btn_holding = false;
+                    btn_hold_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(550));
+                }
+                InputEvent::ButtonRelease => {
+                    let was_holding = btn_holding;
+                    btn_pressed = false;
+                    btn_holding = false;
+                    if !was_holding
+                        && let Err(e) = engine.handle_input(InputEvent::ButtonShort).await
+                    {
+                        tracing::warn!("button short failed: {e:#}");
+                    }
+                }
                 other => {
                     if let Err(e) = engine.handle_input(other).await {
                         tracing::warn!("input {other:?} failed: {e:#}");
@@ -151,6 +171,12 @@ async fn main() -> Result<()> {
                 ok_holding = true;
                 if let Err(e) = engine.handle_input(InputEvent::WheelHoldStart).await {
                     tracing::warn!("wheel hold start failed: {e:#}");
+                }
+            }
+            () = &mut btn_hold_timer, if btn_pressed && !btn_holding => {
+                btn_holding = true;
+                if let Err(e) = engine.handle_input(InputEvent::ButtonLong).await {
+                    tracing::warn!("button hold failed: {e:#}");
                 }
             }
             () = &mut wheel_timer, if pending_wheel_delta != 0 => {
