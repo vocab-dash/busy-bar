@@ -16,10 +16,14 @@ use crate::server::VocabDashClient;
 
 const NUDGE_CHIME: &str = "sounds/calendar_event_starts.snd";
 const DONE_CHIME: &str = "sounds/calendar_reminder_ends.snd";
+const STALL_AFTER: Duration = Duration::from_secs(120);
 const BLACK: &str = "#000000FF";
 const WHITE: &str = "#FFF7EDFF";
 const AMBER: &str = "#F59E0BFF";
 const GOLD: &str = "#FCD34DFF";
+const RED: &str = "#FF1800FF";
+const ORANGE_RED: &str = "#FF5500FF";
+const DARK_RED: &str = "#450A0AFF";
 const EMERALD: &str = "#10B981FF";
 const TRACK: &str = "#141418FF";
 
@@ -47,6 +51,7 @@ pub struct Engine {
     yielded: bool,
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
+    last_review_progress: Option<(u32, Instant)>,
     celebrated_at: Option<DateTime<Utc>>,
     celebration_started: Option<Instant>,
     celebration_dismissed: bool,
@@ -74,6 +79,7 @@ impl Engine {
             yielded: false,
             flash_bright: true,
             last_nudge_chime: None,
+            last_review_progress: None,
             celebrated_at: None,
             celebration_started: None,
             celebration_dismissed: false,
@@ -83,12 +89,26 @@ impl Engine {
         }
     }
 
-    pub fn is_nudging_unanswered(&self) -> bool {
+    pub fn is_stalled_mid_session(&self) -> bool {
         !self.yielded
             && self
                 .state
                 .as_ref()
-                .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done == 0)
+                .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done >= 1)
+            && self
+                .last_review_progress
+                .is_some_and(|(_, at)| at.elapsed() >= STALL_AFTER)
+    }
+
+    pub fn is_nudging_alarm_active(&self) -> bool {
+        if self.yielded {
+            return false;
+        }
+        let unanswered = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done == 0);
+        unanswered || self.is_stalled_mid_session()
     }
 
     pub fn is_yielded(&self) -> bool {
@@ -174,10 +194,23 @@ impl Engine {
 
         if next.mode != BusybarMode::Nudging {
             self.last_nudge_chime = None;
+            self.last_review_progress = None;
             self.flash_bright = true;
-        } else if entering_alarm {
-            self.flash_bright = true;
-            self.show_countdown_text = false;
+        } else if next.nudge.done == 0 {
+            self.last_review_progress = None;
+            if entering_alarm {
+                self.flash_bright = true;
+                self.show_countdown_text = false;
+            }
+        } else {
+            let progressed = self
+                .last_review_progress
+                .is_none_or(|(prev_done, _)| prev_done != next.nudge.done);
+            if progressed {
+                self.last_review_progress = Some((next.nudge.done, Instant::now()));
+                self.last_nudge_chime = None;
+                self.flash_bright = true;
+            }
         }
         if entering_done {
             self.celebrated_at = next.nudge.completed_at;
@@ -263,7 +296,7 @@ impl Engine {
     }
 
     pub async fn tick_nudge_flash(&mut self) -> Result<()> {
-        if !self.is_nudging_unanswered() {
+        if !self.is_nudging_alarm_active() {
             return Ok(());
         }
         self.flash_bright = !self.flash_bright;
@@ -500,13 +533,18 @@ impl Engine {
     }
 
     async fn maybe_chime(&mut self) {
-        if !self.opts.nudge_sound || !self.is_nudging_unanswered() {
+        if !self.opts.nudge_sound || !self.is_nudging_alarm_active() {
             return;
         }
+        let interval = if self.is_stalled_mid_session() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(6)
+        };
         let now = Instant::now();
         if self
             .last_nudge_chime
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(6))
+            .is_some_and(|t| now.duration_since(t) < interval)
         {
             return;
         }
@@ -568,6 +606,27 @@ impl Engine {
                 let target = st.nudge.target.max(1);
                 let fill_w =
                     ((u64::from(st.nudge.done.min(target)) * 72) / u64::from(target)).max(2) as u32;
+                if self.is_stalled_mid_session() {
+                    let (bg, fg, trk, fil, led) = if self.flash_bright {
+                        (RED, BLACK, DARK_RED, BLACK, RED)
+                    } else {
+                        (BLACK, RED, DARK_RED, RED, ORANGE_RED)
+                    };
+                    let label = format!("FINISH {}/{target}", st.nudge.done);
+                    return self
+                        .bar
+                        .draw(
+                            vec![
+                                rect("mad_bg", "front", 0, 0, 72, 16, bg),
+                                text("mad_txt", 36, 6, &label, fg, "center", "bold"),
+                                rect("mad_trk", "front", 0, 13, 72, 3, trk),
+                                rect("mad_fil", "front", 0, 13, fill_w, 3, fil),
+                                back,
+                            ],
+                            Some(led),
+                        )
+                        .await;
+                }
                 let label = format!("{}/{target}", st.nudge.done);
                 self.bar
                     .draw(

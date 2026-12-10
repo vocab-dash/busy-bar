@@ -170,7 +170,7 @@ async fn main() -> Result<()> {
                     tracing::warn!("1s tick failed: {e:#}");
                 }
             }
-            _ = flash.tick(), if engine.is_nudging_unanswered() => {
+            _ = flash.tick(), if engine.is_nudging_alarm_active() => {
                 if let Err(e) = engine.tick_nudge_flash().await {
                     tracing::warn!("flash tick failed: {e:#}");
                 }
