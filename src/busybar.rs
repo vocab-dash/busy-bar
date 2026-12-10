@@ -189,6 +189,10 @@ impl BusybarClient {
         Ok(())
     }
 
+    pub fn invalidate_asset(&self, name: &str) {
+        self.uploaded.lock().unwrap().remove(name);
+    }
+
     pub async fn play_audio(&self, asset_name: &str) -> Result<()> {
         self.post_audio(json!({ "application_name": APP_NAME, "path": asset_name }))
             .await
@@ -201,6 +205,13 @@ impl BusybarClient {
 
     async fn post_audio(&self, body: Value) -> Result<()> {
         let url = self.url("/audio/play");
+        // Stop any currently playing sound so the speaker channel is never busy.
+        let _ = self
+            .http
+            .delete(&url)
+            .headers(self.auth_headers()?)
+            .send()
+            .await;
         let resp = self
             .http
             .post(&url)

@@ -81,17 +81,26 @@ pub fn ogg_opus_to_wav(ogg_bytes: &[u8], requested_rate: u32) -> Result<Vec<u8>>
     }
 
     let samples = resample_48k_to_i16(&pcm_48k, rate);
+    // Brief lead/tail silence lets the Class-D amp wake cleanly and prevents cutting off short words.
+    let lead_pad = (rate as usize * 20) / 1000;
+    let tail_pad = (rate as usize * 80) / 1000;
     let spec = WavSpec {
         channels: 1,
         sample_rate: rate,
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
-    let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+    let mut wav = Vec::with_capacity(44 + (lead_pad + samples.len() + tail_pad) * 2);
     {
         let mut writer = WavWriter::new(Cursor::new(&mut wav), spec)?;
+        for _ in 0..lead_pad {
+            writer.write_sample(0i16)?;
+        }
         for s in samples {
             writer.write_sample(s)?;
+        }
+        for _ in 0..tail_pad {
+            writer.write_sample(0i16)?;
         }
         writer.finalize()?;
     }
@@ -186,7 +195,9 @@ mod tests {
             let wav = ogg_opus_to_wav(&out.stdout, 44_100).expect("valid 44.1 kHz WAV");
             let mut reader = hound::WavReader::new(Cursor::new(&wav)).expect("readable WAV");
             assert_eq!(reader.spec().sample_rate, 44_100);
-            let got: Vec<i16> = reader.samples::<i16>().filter_map(Result::ok).collect();
+            let got_all: Vec<i16> = reader.samples::<i16>().filter_map(Result::ok).collect();
+            let lead = (44_100usize * 20) / 1000;
+            let got = &got_all[lead..];
             let n = got.len().min(ref_samples.len());
             assert!(n > 10_000, "too few decoded samples ({n}) for {app}");
             let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);

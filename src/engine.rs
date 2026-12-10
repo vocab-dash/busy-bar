@@ -20,7 +20,6 @@ const BLACK: &str = "#000000FF";
 const WHITE: &str = "#FFF7EDFF";
 const AMBER: &str = "#F59E0BFF";
 const GOLD: &str = "#FCD34DFF";
-const SKY: &str = "#38BDF8FF";
 const EMERALD: &str = "#10B981FF";
 const TRACK: &str = "#111827FF";
 
@@ -42,7 +41,9 @@ pub struct Engine {
     word_idx: usize,
     view: FrontView,
     last_rotate: Instant,
-    last_wick_h: Option<u32>,
+    show_countdown_text: bool,
+    last_countdown_sec: Option<i64>,
+    last_wick_state: Option<(u32, String)>,
     flash_bright: bool,
     last_nudge_chime: Option<Instant>,
     celebrated_at: Option<DateTime<Utc>>,
@@ -66,7 +67,9 @@ impl Engine {
             word_idx: 0,
             view: FrontView::Word,
             last_rotate: now,
-            last_wick_h: None,
+            show_countdown_text: false,
+            last_countdown_sec: None,
+            last_wick_state: None,
             flash_bright: true,
             last_nudge_chime: None,
             celebrated_at: None,
@@ -166,6 +169,7 @@ impl Engine {
             self.flash_bright = true;
         } else if entering_alarm {
             self.flash_bright = true;
+            self.show_countdown_text = false;
         }
         if entering_done {
             self.celebrated_at = next.nudge.completed_at;
@@ -211,18 +215,34 @@ impl Engine {
             return Ok(());
         }
         let now = Instant::now();
+        let rem = self.remaining_secs(&st).filter(|&r| r > 0);
+
+        if self.show_countdown_text {
+            if rem.is_none() {
+                self.show_countdown_text = false;
+                self.last_countdown_sec = None;
+                self.redraw().await?;
+            } else if rem != self.last_countdown_sec {
+                self.last_countdown_sec = rem;
+                self.redraw().await?;
+            }
+            return Ok(());
+        }
+
         if st.words.len() > 1
             && now.duration_since(self.last_rotate)
                 >= Duration::from_secs(u64::from(st.config.rotate_secs.max(5)))
         {
             return self.step_word(1).await;
         }
-        let wick_h = self
-            .remaining_secs(&st)
-            .filter(|&r| r > 0)
-            .map(|r| wick_height(r, st.config.nudge_every_mins));
-        if wick_h != self.last_wick_h {
-            self.last_wick_h = wick_h;
+        let wick_state = rem.map(|r| {
+            (
+                wick_height(r, st.config.nudge_every_mins),
+                countdown_color(r, st.config.nudge_every_mins),
+            )
+        });
+        if wick_state != self.last_wick_state {
+            self.last_wick_state = wick_state;
             self.redraw().await?;
         }
         Ok(())
@@ -249,10 +269,20 @@ impl Engine {
             return self.step_word(delta).await;
         }
         match ev {
-            InputEvent::WheelNext => self.step_word(1).await?,
-            InputEvent::WheelPrev => self.step_word(-1).await?,
+            InputEvent::WheelNext => {
+                self.show_countdown_text = false;
+                self.step_word(1).await?;
+            }
+            InputEvent::WheelPrev => {
+                self.show_countdown_text = false;
+                self.step_word(-1).await?;
+            }
             InputEvent::WheelClick => {
-                self.cycle_view();
+                if self.show_countdown_text {
+                    self.show_countdown_text = false;
+                } else {
+                    self.cycle_view();
+                }
                 self.redraw().await?;
             }
             InputEvent::WheelLong if mode == BusybarMode::Nudging => {
@@ -260,9 +290,14 @@ impl Engine {
                 self.apply_state(next).await?;
             }
             InputEvent::WheelLong => {
-                if let Err(e) = self.play_current_audio().await {
-                    tracing::warn!("audio playback failed: {e:#}");
+                if self.show_countdown_text {
+                    self.show_countdown_text = false;
+                    self.last_countdown_sec = None;
+                } else if let Some(r) = self.remaining_secs(&st).filter(|&r| r > 0) {
+                    self.show_countdown_text = true;
+                    self.last_countdown_sec = Some(r);
                 }
+                self.redraw().await?;
             }
             InputEvent::ButtonShort if mode == BusybarMode::Nudging => self.sync_state().await?,
             InputEvent::ButtonShort => match st.config.button_action {
@@ -272,16 +307,21 @@ impl Engine {
                     }
                 }
                 BusybarButtonAction::ToggleMeaning => {
+                    self.show_countdown_text = false;
                     self.cycle_view();
                     self.redraw().await?;
                 }
-                BusybarButtonAction::NextWord => self.step_word(1).await?,
+                BusybarButtonAction::NextWord => {
+                    self.show_countdown_text = false;
+                    self.step_word(1).await?;
+                }
             },
             InputEvent::ButtonLong if mode == BusybarMode::Nudging => {
                 let next = self.server.snooze_nudge(15).await?;
                 self.apply_state(next).await?;
             }
             InputEvent::ButtonLong => {
+                self.show_countdown_text = false;
                 self.cycle_view();
                 self.redraw().await?;
             }
@@ -296,6 +336,7 @@ impl Engine {
         if self.effective_mode(&st) == BusybarMode::Celebrating {
             self.celebration_dismissed = true;
         }
+        self.show_countdown_text = false;
         self.step_word(delta).await
     }
 
@@ -355,7 +396,14 @@ impl Engine {
         };
         tracing::info!(asset = %name, bytes = wav.len(), spelling = %word.spelling, "playing word audio");
         self.bar.upload_asset(&name, &wav).await?;
-        self.bar.play_audio(&name).await
+        if let Err(first_err) = self.bar.play_audio(&name).await {
+            tracing::warn!(asset = %name, err = %first_err, "audio play failed; re-uploading and retrying once");
+            self.bar.invalidate_asset(&name);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.bar.upload_asset(&name, &wav).await?;
+            self.bar.play_audio(&name).await?;
+        }
+        Ok(())
     }
 
     async fn ensure_png(&mut self, word: &BusybarWord, view: FrontView) -> Result<String> {
@@ -486,7 +534,43 @@ impl Engine {
             }
             BusybarMode::Ambient => {
                 let rem = self.remaining_secs(&st).filter(|&r| r > 0);
-                self.last_wick_h = rem.map(|r| wick_height(r, st.config.nudge_every_mins));
+                self.last_wick_state = rem.map(|r| {
+                    (
+                        wick_height(r, st.config.nudge_every_mins),
+                        countdown_color(r, st.config.nudge_every_mins),
+                    )
+                });
+
+                if self.show_countdown_text
+                    && let Some(r) = rem
+                {
+                    let color = countdown_color(r, st.config.nudge_every_mins);
+                    let font = if r >= 3600 { "bold" } else { "large" };
+                    let mut els = vec![
+                        rect("c_bg", "front", 0, 0, 72, 16, BLACK),
+                        rect(
+                            "c_stripe",
+                            "front",
+                            0,
+                            0,
+                            1,
+                            16,
+                            &st.config.language.accent_rgba(),
+                        ),
+                        text(
+                            "c_time",
+                            36,
+                            8,
+                            &format_countdown(r),
+                            &color,
+                            "center",
+                            font,
+                        ),
+                    ];
+                    append_wick(&mut els, r, st.config.nudge_every_mins);
+                    els.push(back);
+                    return self.bar.draw(els, None).await;
+                }
 
                 let mut els = Vec::new();
                 if let Some(word) = self.current_word().cloned() {
@@ -534,8 +618,36 @@ impl Engine {
     }
 }
 
-pub fn countdown_color(remaining_secs: i64) -> &'static str {
-    if remaining_secs <= 600 { GOLD } else { SKY }
+/// Smooth Green → Yellow → Red gradient as remaining time drains from `100%` → `50%` → `0%`.
+pub fn countdown_color(remaining_secs: i64, every_mins: u16) -> String {
+    let total = f32::from(every_mins.max(1)) * 60.0;
+    let frac = (remaining_secs as f32 / total).clamp(0.0, 1.0);
+    let lerp = |a: u8, b: u8, t: f32| -> u8 {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
+    };
+    const GREEN: [u8; 3] = [34, 197, 94]; // #22C55E
+    const YELLOW: [u8; 3] = [250, 204, 21]; // #FACC15
+    const RED: [u8; 3] = [239, 68, 68]; // #EF4444
+    let (from, to, t) = if frac >= 0.5 {
+        (YELLOW, GREEN, (frac - 0.5) * 2.0)
+    } else {
+        (RED, YELLOW, frac * 2.0)
+    };
+    format!(
+        "#{:02X}{:02X}{:02X}FF",
+        lerp(from[0], to[0], t),
+        lerp(from[1], to[1], t),
+        lerp(from[2], to[2], t),
+    )
+}
+
+pub fn format_countdown(remaining_secs: i64) -> String {
+    let rem = remaining_secs.max(0);
+    if rem >= 3600 {
+        format!("{}h{:02}", rem / 3600, (rem % 3600) / 60)
+    } else {
+        format!("{:02}:{:02}", rem / 60, rem % 60)
+    }
 }
 
 fn wick_height(remaining_secs: i64, every_mins: u16) -> u32 {
@@ -545,6 +657,7 @@ fn wick_height(remaining_secs: i64, every_mins: u16) -> u32 {
 
 fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, every_mins: u16) {
     let fill_h = wick_height(remaining_secs, every_mins);
+    let color = countdown_color(remaining_secs, every_mins);
     els.push(rect("wick_bg", "front", 71, 0, 1, 16, TRACK));
     els.push(rect(
         "wick_fill",
@@ -553,7 +666,7 @@ fn append_wick(els: &mut Vec<Value>, remaining_secs: i64, every_mins: u16) {
         (16 - fill_h) as i32,
         1,
         fill_h,
-        countdown_color(remaining_secs),
+        &color,
     ));
 }
 
@@ -570,9 +683,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn countdown_wick_colors_and_height() {
-        assert_eq!(countdown_color(600), GOLD);
-        assert_eq!(countdown_color(601), SKY);
+    fn countdown_gradient_and_labels() {
+        assert_eq!(countdown_color(3600, 60), "#22C55EFF");
+        assert_eq!(countdown_color(1800, 60), "#FACC15FF");
+        assert_eq!(countdown_color(0, 60), "#EF4444FF");
+        assert_eq!(format_countdown(147), "02:27");
+        assert_eq!(format_countdown(3720), "1h02");
         assert_eq!(wick_height(900, 60), 4);
         assert_eq!(
             sanitize_scroll_ascii("don\u{2019}t \u{2014} wait\u{2026}"),
