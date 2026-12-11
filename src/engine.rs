@@ -9,7 +9,7 @@ use chrono::{DateTime, Timelike, Utc};
 
 use crate::audio::{
     ogg_opus_to_wav, synth_done_wav, synth_nudge_stage1_wav, synth_nudge_stage2_wav,
-    synth_nudge_stage3_wav,
+    synth_nudge_stage3_variant_wav,
 };
 use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text};
 use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
@@ -36,6 +36,14 @@ const RGB_GOLD: [u8; 3] = [252, 211, 77];
 const RGB_RED: [u8; 3] = [255, 24, 0];
 const RGB_DARK_RED: [u8; 3] = [69, 10, 10];
 const RGB_EMERALD: [u8; 3] = [16, 185, 129];
+
+#[derive(Debug, Clone, Copy)]
+enum ChimeKind {
+    Stage1,
+    Stage2,
+    Stage3(usize),
+    Done,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -265,7 +273,7 @@ impl Engine {
         self.redraw().await?;
 
         if entering_done {
-            self.play_synth_chime("done").await;
+            self.play_synth_chime(ChimeKind::Done).await;
         } else if entering_alarm {
             self.maybe_chime().await;
         }
@@ -491,7 +499,9 @@ impl Engine {
                 "max snoozes reached; refusing snooze"
             );
             if self.opts.nudge_sound {
-                self.play_synth_chime("s3").await;
+                let v = (self.chime_count as usize) % 5;
+                self.chime_count = self.chime_count.saturating_add(1);
+                self.play_synth_chime(ChimeKind::Stage3(v)).await;
             }
             return Ok(());
         }
@@ -666,18 +676,22 @@ impl Engine {
         }
     }
 
-    async fn play_synth_chime(&mut self, kind: &'static str) {
+    async fn play_synth_chime(&mut self, kind: ChimeKind) {
         let rate = self.opts.audio_rate;
-        let name = format!("chime-{kind}-{rate}.wav");
+        let name = match kind {
+            ChimeKind::Stage1 => format!("chime-s1-{rate}.wav"),
+            ChimeKind::Stage2 => format!("chime-s2-{rate}.wav"),
+            ChimeKind::Stage3(v) => format!("chime-s3-{v}-{rate}.wav"),
+            ChimeKind::Done => format!("chime-done-{rate}.wav"),
+        };
         let wav = if let Some(cached) = self.wav_cache.get(&name) {
             cached.clone()
         } else {
             let synth = match kind {
-                "s1" => synth_nudge_stage1_wav(rate),
-                "s2" => synth_nudge_stage2_wav(rate),
-                "s3" => synth_nudge_stage3_wav(rate),
-                "done" => synth_done_wav(rate),
-                _ => synth_nudge_stage1_wav(rate),
+                ChimeKind::Stage1 => synth_nudge_stage1_wav(rate),
+                ChimeKind::Stage2 => synth_nudge_stage2_wav(rate),
+                ChimeKind::Stage3(v) => synth_nudge_stage3_variant_wav(rate, v),
+                ChimeKind::Done => synth_done_wav(rate),
             };
             let Ok(bytes) = synth else { return };
             if self.wav_cache.len() >= 128 {
@@ -706,24 +720,26 @@ impl Engine {
         let elapsed = now.duration_since(started);
         let stalled = self.is_stalled_mid_session();
 
-        // 3-stage escalation with subtle cadence jitter so your brain can't habituate to it:
+        // 3-stage escalation with varied Stage 3 motifs + unpredictable cadence:
         //   Stage 1 (0–30 s):   crisp bell chime every ~10 s
         //   Stage 2 (30–90 s):  loud bright triple-chirp every ~6 s
-        //   Stage 3 (90 s+ or stalled mid-session): harsh 2.4–3.3 kHz warble every ~3.5 s
-        let jitter_ms: u64 = match self.chime_count % 3 {
-            0 => 0,
-            1 => 450,
-            _ => 900,
-        };
-        let (stage, base_ms): (&'static str, u64) = if stalled || elapsed >= Duration::from_secs(90)
-        {
-            ("s3", 3_100)
+        //   Stage 3 (90 s+ or stalled mid-session): 5 distinct 1.9–3.45 kHz motifs at 2.4–4.5 s
+        const S3_ORDER: [usize; 10] = [0, 3, 1, 4, 2, 1, 3, 0, 4, 2];
+        const S3_GAPS_MS: [u64; 7] = [2_400, 3_900, 2_800, 4_500, 3_150, 2_550, 4_150];
+
+        let count = self.chime_count as usize;
+        let (kind, interval) = if stalled || elapsed >= Duration::from_secs(90) {
+            (
+                ChimeKind::Stage3(S3_ORDER[count % S3_ORDER.len()]),
+                Duration::from_millis(S3_GAPS_MS[count % S3_GAPS_MS.len()]),
+            )
         } else if elapsed >= Duration::from_secs(30) {
-            ("s2", 5_600)
+            let jitter_ms = [0u64, 500, 950][count % 3];
+            (ChimeKind::Stage2, Duration::from_millis(5_500 + jitter_ms))
         } else {
-            ("s1", 9_500)
+            let jitter_ms = [0u64, 650, 1_100][count % 3];
+            (ChimeKind::Stage1, Duration::from_millis(9_400 + jitter_ms))
         };
-        let interval = Duration::from_millis(base_ms + jitter_ms);
         if self
             .last_nudge_chime
             .is_some_and(|t| now.duration_since(t) < interval)
@@ -732,7 +748,7 @@ impl Engine {
         }
         self.last_nudge_chime = Some(now);
         self.chime_count = self.chime_count.saturating_add(1);
-        self.play_synth_chime(stage).await;
+        self.play_synth_chime(kind).await;
     }
 
     fn outside_active_hours(&self, st: &BusybarState) -> bool {

@@ -107,20 +107,63 @@ pub fn synth_nudge_stage2_wav(requested_rate: u32) -> Result<Vec<u8>> {
     encode_mono_wav(&pcm, rate)
 }
 
-/// Stage 3 (90 s+ or stalled mid-review): maximum-loudness full-scale 2.35–3.32 kHz dissonant
-/// warble bursts right in the tiny-speaker and human-ear sensitivity peak.
-pub fn synth_nudge_stage3_wav(requested_rate: u32) -> Result<Vec<u8>> {
+/// Number of distinct Stage 3 alarm motifs rotated to defeat auditory habituation.
+pub const STAGE3_VARIANTS: usize = 5;
+
+/// Stage 3 (90 s+ or stalled mid-review): 5 distinct maximum-loudness 1.9–3.45 kHz motifs with
+/// varied rhythms, sweeps, stutters, and dissonant warbles so your brain can't tune them out.
+pub fn synth_nudge_stage3_variant_wav(requested_rate: u32, variant: usize) -> Result<Vec<u8>> {
     let rate = resolve_sample_rate(requested_rate);
     let mut pcm = Vec::new();
-    for hit in 0..3 {
-        let (f0, f1) = if hit % 2 == 0 {
-            (2349.32, 3135.96)
-        } else {
-            (2489.02, 3322.44)
-        };
-        append_harsh_pulse(&mut pcm, rate, f0, f1, 125, 0.98, 3.8);
-        if hit < 2 {
-            append_silence(&mut pcm, rate, 42);
+    match variant % STAGE3_VARIANTS {
+        // 0: Rising siren sweep + two sharp high stabs
+        0 => {
+            append_sweep_pulse(&mut pcm, rate, 1900.0, 3250.0, 175, 0.98, 3.6);
+            append_silence(&mut pcm, rate, 45);
+            append_harsh_pulse(&mut pcm, rate, 2950.0, 2950.0, 75, 0.98, 3.8);
+            append_silence(&mut pcm, rate, 35);
+            append_harsh_pulse(&mut pcm, rate, 3180.0, 3180.0, 95, 0.98, 3.8);
+        }
+        // 1: Rapid irregular 5-chirp staccato stutter
+        1 => {
+            for (idx, freq) in [2600.0, 3150.0, 2300.0, 3380.0, 2820.0].iter().enumerate() {
+                append_harsh_pulse(&mut pcm, rate, *freq, *freq, 58, 0.98, 3.8);
+                if idx < 4 {
+                    append_silence(&mut pcm, rate, if idx % 2 == 0 { 26 } else { 42 });
+                }
+            }
+        }
+        // 2: Dissonant tritone FM warble bursts
+        2 => {
+            for hit in 0..3 {
+                let (f0, f1) = if hit % 2 == 0 {
+                    (2349.32, 3135.96)
+                } else {
+                    (2489.02, 3322.44)
+                };
+                append_harsh_pulse(&mut pcm, rate, f0, f1, 120, 0.98, 3.8);
+                if hit < 2 {
+                    append_silence(&mut pcm, rate, 40);
+                }
+            }
+        }
+        // 3: Two urgent falling drops + sudden high ping
+        3 => {
+            append_sweep_pulse(&mut pcm, rate, 3320.0, 1960.0, 130, 0.98, 3.6);
+            append_silence(&mut pcm, rate, 35);
+            append_sweep_pulse(&mut pcm, rate, 3200.0, 2050.0, 115, 0.98, 3.6);
+            append_silence(&mut pcm, rate, 55);
+            append_harsh_pulse(&mut pcm, rate, 3420.0, 3420.0, 105, 0.98, 3.8);
+        }
+        // 4: Syncopated uneven rhythm (short jab, long warble, high jab, rising sweep)
+        _ => {
+            append_harsh_pulse(&mut pcm, rate, 2750.0, 2750.0, 65, 0.98, 3.8);
+            append_silence(&mut pcm, rate, 30);
+            append_harsh_pulse(&mut pcm, rate, 2220.0, 3080.0, 165, 0.98, 3.8);
+            append_silence(&mut pcm, rate, 55);
+            append_harsh_pulse(&mut pcm, rate, 3350.0, 3350.0, 60, 0.98, 3.8);
+            append_silence(&mut pcm, rate, 25);
+            append_sweep_pulse(&mut pcm, rate, 2150.0, 3420.0, 135, 0.98, 3.8);
         }
     }
     encode_mono_wav(&pcm, rate)
@@ -190,6 +233,37 @@ fn append_harsh_pulse(
         } else {
             f0
         };
+        phase += tau * freq / f64::from(rate);
+        let raw = phase.sin() + 0.45 * (3.0 * phase).sin() + 0.25 * (2.0 * phase).sin();
+        let clipped = (drive * raw).tanh() / norm;
+        let fade_in = (i as f64 / edge).min(1.0);
+        let fade_out = ((n.saturating_sub(i)) as f64 / edge).min(1.0);
+        let env = fade_in.min(fade_out);
+        let s = (clipped * env * amp * f64::from(i16::MAX))
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.push(s);
+    }
+}
+
+/// High-RMS linear frequency sweep (`f_start → f_end`) with soft-clipped odd harmonics.
+fn append_sweep_pulse(
+    out: &mut Vec<i16>,
+    rate: u32,
+    f_start: f64,
+    f_end: f64,
+    ms: u32,
+    amp: f64,
+    drive: f64,
+) {
+    let n = (rate as usize * ms as usize) / 1000;
+    let edge = ((rate as usize * 3) / 1000).max(1) as f64;
+    let tau = std::f64::consts::TAU;
+    let mut phase = 0.0_f64;
+    let norm = drive.tanh().max(0.01);
+    for i in 0..n {
+        let frac = i as f64 / n.max(1) as f64;
+        let freq = f_start + (f_end - f_start) * frac;
         phase += tau * freq / f64::from(rate);
         let raw = phase.sin() + 0.45 * (3.0 * phase).sin() + 0.25 * (2.0 * phase).sin();
         let clipped = (drive * raw).tanh() / norm;
@@ -284,10 +358,15 @@ mod tests {
         };
         let s1 = synth_nudge_stage1_wav(44_100).unwrap();
         let s2 = synth_nudge_stage2_wav(44_100).unwrap();
-        let s3 = synth_nudge_stage3_wav(44_100).unwrap();
         let done = synth_done_wav(44_100).unwrap();
         assert!(rms(&s1) < rms(&s2), "stage 2 should be louder than stage 1");
-        assert!(rms(&s2) < rms(&s3), "stage 3 should be louder than stage 2");
+        for v in 0..STAGE3_VARIANTS {
+            let s3 = synth_nudge_stage3_variant_wav(44_100, v).unwrap();
+            assert!(
+                rms(&s2) < rms(&s3),
+                "stage 3 variant {v} should be louder than stage 2"
+            );
+        }
         assert!(rms(&done) > 0.05);
     }
 
