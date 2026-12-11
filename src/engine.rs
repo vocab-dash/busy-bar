@@ -17,6 +17,8 @@ use crate::render::{FrontView, LedRenderer, WickPixels};
 use crate::server::VocabDashClient;
 
 const STALL_AFTER: Duration = Duration::from_secs(120);
+/// Stop screaming if the user still hasn't graded a card 5 min after `STALL_AFTER` (7 min total).
+const STALL_GIVE_UP_AFTER: Duration = Duration::from_secs(420);
 const SNOOZE_MINS: u16 = 5;
 const MAX_SNOOZES: u8 = 3;
 /// Physical mode switch position for the Apps switcher (`0=BUSY, 1=CUSTOM, 2=OFF, 3=APPS, 4=SETTINGS`).
@@ -74,6 +76,7 @@ pub struct Engine {
     chime_count: u32,
     last_nudge_chime: Option<Instant>,
     last_review_progress: Option<(u32, Instant)>,
+    stalled_gave_up: bool,
     snooze_count: u8,
     celebrated_at: Option<DateTime<Utc>>,
     celebration_started: Option<Instant>,
@@ -108,6 +111,7 @@ impl Engine {
             chime_count: 0,
             last_nudge_chime: None,
             last_review_progress: None,
+            stalled_gave_up: false,
             snooze_count: 0,
             celebrated_at: None,
             celebration_started: None,
@@ -119,15 +123,24 @@ impl Engine {
         }
     }
 
+    fn is_stalled_timed_out(&self, st: &BusybarState) -> bool {
+        st.mode == BusybarMode::Nudging
+            && st.nudge.done >= 1
+            && self
+                .last_review_progress
+                .is_some_and(|(_, at)| at.elapsed() >= STALL_GIVE_UP_AFTER)
+    }
+
     pub fn is_stalled_mid_session(&self) -> bool {
         !self.yielded
             && self
                 .state
                 .as_ref()
                 .is_some_and(|s| s.mode == BusybarMode::Nudging && s.nudge.done >= 1)
-            && self
-                .last_review_progress
-                .is_some_and(|(_, at)| at.elapsed() >= STALL_AFTER)
+            && self.last_review_progress.is_some_and(|(_, at)| {
+                let e = at.elapsed();
+                e >= STALL_AFTER && e < STALL_GIVE_UP_AFTER
+            })
     }
 
     pub fn is_nudging_alarm_active(&self) -> bool {
@@ -155,12 +168,12 @@ impl Engine {
     }
 
     fn effective_mode(&self, st: &BusybarState) -> BusybarMode {
-        if st.mode == BusybarMode::Celebrating
+        let celebration_done = st.mode == BusybarMode::Celebrating
             && (self.celebration_dismissed
                 || self
                     .celebration_started
-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(6)))
-        {
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(6)));
+        if self.is_stalled_timed_out(st) || celebration_done {
             BusybarMode::Ambient
         } else {
             st.mode
@@ -243,9 +256,11 @@ impl Engine {
             self.chime_count = 0;
             self.last_nudge_chime = None;
             self.last_review_progress = None;
+            self.stalled_gave_up = false;
             self.flash_bright = true;
         } else if next.nudge.done == 0 {
             self.last_review_progress = None;
+            self.stalled_gave_up = false;
             if entering_alarm {
                 self.alarm_started = Some(Instant::now());
                 self.chime_count = 0;
@@ -258,6 +273,7 @@ impl Engine {
                 .is_none_or(|(prev_done, _)| prev_done != next.nudge.done);
             if progressed {
                 self.last_review_progress = Some((next.nudge.done, Instant::now()));
+                self.stalled_gave_up = false;
                 self.alarm_started = None;
                 self.chime_count = 0;
                 self.last_nudge_chime = None;
@@ -338,6 +354,16 @@ impl Engine {
                 self.redraw().await?;
                 self.prefetch_next().await;
             }
+            return Ok(());
+        }
+        if self.is_stalled_timed_out(&st) && !self.stalled_gave_up {
+            tracing::info!("stalled review alarm timed out after 5m; returning to Ambient");
+            self.stalled_gave_up = true;
+            self.alarm_started = None;
+            self.chime_count = 0;
+            self.last_nudge_chime = None;
+            self.last_rotate = Instant::now();
+            self.redraw().await?;
             return Ok(());
         }
         if self.effective_mode(&st) != BusybarMode::Ambient {
