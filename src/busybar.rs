@@ -569,7 +569,7 @@ pub fn scrolling_text(id: &str, x: i32, y: i32, width: u32, s: &str, color: &str
     json!({
         "id": id, "display": "front", "type": "text",
         "x": x, "y": y, "align": "mid_left", "width": width,
-        "text": s, "font": "global", "color": color, "scroll_rate": 900
+        "text": s, "font": "global", "color": color, "scroll_rate": 780
     })
 }
 

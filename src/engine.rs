@@ -200,6 +200,16 @@ impl Engine {
         st.words.get(self.word_idx % st.words.len().max(1))
     }
 
+    fn is_showing_scrolling_meaning(&self) -> bool {
+        if self.show_countdown_text || self.view != FrontView::Meaning {
+            return false;
+        }
+        self.current_word().is_some_and(|w| {
+            let clean = sanitize_scroll_ascii(&w.meaning);
+            clean.is_ascii() && clean.len() > 10
+        })
+    }
+
     pub async fn sync_state(&mut self) -> Result<()> {
         let next = self.server.fetch_state().await?;
         self.apply_state(next).await
@@ -207,6 +217,7 @@ impl Engine {
 
     async fn apply_state(&mut self, next: BusybarState) -> Result<()> {
         let prev_mode = self.state.as_ref().map(|s| s.mode);
+        let prev_enabled = self.state.as_ref().map(|s| s.config.enabled);
         let prev_id = self.current_word().map(|w| w.vocab_id);
         self.clock_offset_secs = (next.server_time - Utc::now()).num_seconds();
 
@@ -266,11 +277,37 @@ impl Engine {
             self.snooze_count = 0;
         }
 
+        let next_mode = next.mode;
+        let next_enabled = next.config.enabled;
         self.state = Some(next);
         if self.yielded {
             return Ok(());
         }
-        self.redraw().await?;
+        let next_id = self.current_word().map(|w| w.vocab_id);
+        let same_ambient_card = prev_mode == Some(BusybarMode::Ambient)
+            && next_mode == BusybarMode::Ambient
+            && prev_enabled == Some(next_enabled)
+            && prev_id == next_id
+            && prev_id.is_some();
+        if same_ambient_card {
+            // Avoid interrupting an active marquee scroll on periodic 30s fallback polls when
+            // the displayed card and mode haven't changed; update only the wick if it moved.
+            if let Some(st) = self.state.clone() {
+                let rem = self.remaining_secs(&st).filter(|&r| r > 0);
+                let wick_state = rem.map(|r| compute_wick(r, countdown_span_secs(&st)));
+                if wick_state != self.last_wick_state {
+                    self.last_wick_state = wick_state;
+                    if self.is_showing_scrolling_meaning() {
+                        let slot = self.render_chrome_png_slot(wick_state).await?;
+                        self.bar.draw(vec![image("front", slot)], None).await?;
+                    } else {
+                        self.redraw().await?;
+                    }
+                }
+            }
+        } else {
+            self.redraw().await?;
+        }
 
         if entering_done {
             self.play_synth_chime(ChimeKind::Done).await;
@@ -331,7 +368,14 @@ impl Engine {
         let wick_state = rem.map(|r| compute_wick(r, span_secs));
         if wick_state != self.last_wick_state {
             self.last_wick_state = wick_state;
-            self.redraw().await?;
+            if self.is_showing_scrolling_meaning() {
+                // Update only the `"front"` chrome PNG so `"overlay_text"` keeps scrolling smoothly
+                // without resetting back to pixel 0 on every wick tick.
+                let slot = self.render_chrome_png_slot(wick_state).await?;
+                self.bar.draw(vec![image("front", slot)], None).await?;
+            } else {
+                self.redraw().await?;
+            }
         }
         Ok(())
     }
@@ -560,6 +604,7 @@ impl Engine {
             FrontView::Word | FrontView::Reading => FrontView::Meaning,
             FrontView::Meaning => FrontView::Word,
         };
+        self.last_rotate = Instant::now();
     }
 
     async fn play_current_audio(&mut self) -> Result<()> {
@@ -883,12 +928,13 @@ impl Engine {
                         {
                             let accent = word.language.accent_rgba();
                             let slot = self.render_chrome_png_slot(wick_px).await?;
+                            let marquee = format!("{clean_meaning}   --   ");
                             let overlay = scrolling_text(
                                 "overlay_text",
                                 3,
                                 8,
                                 if rem.is_some() { 66 } else { 68 },
-                                &clean_meaning,
+                                &marquee,
                                 &accent,
                             );
                             (slot, overlay, Some(BLACK.to_string()))
