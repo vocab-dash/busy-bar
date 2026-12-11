@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 
-use crate::audio::{ogg_opus_to_wav, synth_done_wav, synth_mad_wav, synth_nudge_wav};
+use crate::audio::{
+    ogg_opus_to_wav, synth_done_wav, synth_nudge_stage1_wav, synth_nudge_stage2_wav,
+    synth_nudge_stage3_wav,
+};
 use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text};
 use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
 use crate::render::{FrontView, LedRenderer, WickPixels};
@@ -59,6 +62,8 @@ pub struct Engine {
     switch_pos: Option<u32>,
     in_other_app: bool,
     flash_bright: bool,
+    alarm_started: Option<Instant>,
+    chime_count: u32,
     last_nudge_chime: Option<Instant>,
     last_review_progress: Option<(u32, Instant)>,
     snooze_count: u8,
@@ -91,6 +96,8 @@ impl Engine {
             switch_pos: None,
             in_other_app: false,
             flash_bright: true,
+            alarm_started: None,
+            chime_count: 0,
             last_nudge_chime: None,
             last_review_progress: None,
             snooze_count: 0,
@@ -213,12 +220,16 @@ impl Engine {
                 || next.nudge.completed_at != self.celebrated_at);
 
         if next.mode != BusybarMode::Nudging {
+            self.alarm_started = None;
+            self.chime_count = 0;
             self.last_nudge_chime = None;
             self.last_review_progress = None;
             self.flash_bright = true;
         } else if next.nudge.done == 0 {
             self.last_review_progress = None;
             if entering_alarm {
+                self.alarm_started = Some(Instant::now());
+                self.chime_count = 0;
                 self.flash_bright = true;
                 self.show_countdown_text = false;
             }
@@ -228,6 +239,8 @@ impl Engine {
                 .is_none_or(|(prev_done, _)| prev_done != next.nudge.done);
             if progressed {
                 self.last_review_progress = Some((next.nudge.done, Instant::now()));
+                self.alarm_started = None;
+                self.chime_count = 0;
                 self.last_nudge_chime = None;
                 self.flash_bright = true;
             }
@@ -333,6 +346,9 @@ impl Engine {
                     self.yielded = true;
                     self.show_countdown_text = false;
                     self.in_other_app = false;
+                    self.alarm_started = None;
+                    self.chime_count = 0;
+                    self.last_nudge_chime = None;
                     self.bar.clear_all().await;
                 } else {
                     self.in_other_app = false;
@@ -347,6 +363,9 @@ impl Engine {
                     tracing::info!(pos, "mode switch left Apps; yielding display");
                     self.yielded = true;
                     self.show_countdown_text = false;
+                    self.alarm_started = None;
+                    self.chime_count = 0;
+                    self.last_nudge_chime = None;
                     self.bar.clear_all().await;
                 }
                 return Ok(());
@@ -359,7 +378,14 @@ impl Engine {
                 if self.switch_pos == Some(APPS_SWITCH_POS) && !self.in_other_app {
                     tracing::info!("Start held on Apps switcher; launching Vocab Dash display");
                     self.yielded = false;
-                    return self.redraw().await;
+                    if self.is_nudging_alarm_active() {
+                        self.alarm_started = Some(Instant::now());
+                        self.chime_count = 0;
+                        self.last_nudge_chime = None;
+                    }
+                    self.redraw().await?;
+                    self.maybe_chime().await;
+                    return Ok(());
                 }
                 tracing::info!(
                     switch_pos = ?self.switch_pos,
@@ -465,7 +491,7 @@ impl Engine {
                 "max snoozes reached; refusing snooze"
             );
             if self.opts.nudge_sound {
-                self.play_synth_chime("mad").await;
+                self.play_synth_chime("s3").await;
             }
             return Ok(());
         }
@@ -647,9 +673,11 @@ impl Engine {
             cached.clone()
         } else {
             let synth = match kind {
-                "mad" => synth_mad_wav(rate),
+                "s1" => synth_nudge_stage1_wav(rate),
+                "s2" => synth_nudge_stage2_wav(rate),
+                "s3" => synth_nudge_stage3_wav(rate),
                 "done" => synth_done_wav(rate),
-                _ => synth_nudge_wav(rate),
+                _ => synth_nudge_stage1_wav(rate),
             };
             let Ok(bytes) = synth else { return };
             if self.wav_cache.len() >= 128 {
@@ -673,13 +701,29 @@ impl Engine {
         if !self.opts.nudge_sound || !self.is_nudging_alarm_active() {
             return;
         }
-        let stalled = self.is_stalled_mid_session();
-        let interval = if stalled {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_secs(6)
-        };
         let now = Instant::now();
+        let started = *self.alarm_started.get_or_insert(now);
+        let elapsed = now.duration_since(started);
+        let stalled = self.is_stalled_mid_session();
+
+        // 3-stage escalation with subtle cadence jitter so your brain can't habituate to it:
+        //   Stage 1 (0–30 s):   crisp bell chime every ~10 s
+        //   Stage 2 (30–90 s):  loud bright triple-chirp every ~6 s
+        //   Stage 3 (90 s+ or stalled mid-session): harsh 2.4–3.3 kHz warble every ~3.5 s
+        let jitter_ms: u64 = match self.chime_count % 3 {
+            0 => 0,
+            1 => 450,
+            _ => 900,
+        };
+        let (stage, base_ms): (&'static str, u64) = if stalled || elapsed >= Duration::from_secs(90)
+        {
+            ("s3", 3_100)
+        } else if elapsed >= Duration::from_secs(30) {
+            ("s2", 5_600)
+        } else {
+            ("s1", 9_500)
+        };
+        let interval = Duration::from_millis(base_ms + jitter_ms);
         if self
             .last_nudge_chime
             .is_some_and(|t| now.duration_since(t) < interval)
@@ -687,8 +731,8 @@ impl Engine {
             return;
         }
         self.last_nudge_chime = Some(now);
-        self.play_synth_chime(if stalled { "mad" } else { "nudge" })
-            .await;
+        self.chime_count = self.chime_count.saturating_add(1);
+        self.play_synth_chime(stage).await;
     }
 
     fn outside_active_hours(&self, st: &BusybarState) -> bool {

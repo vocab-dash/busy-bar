@@ -84,26 +84,43 @@ pub fn ogg_opus_to_wav(ogg_bytes: &[u8], requested_rate: u32) -> Result<Vec<u8>>
     encode_mono_wav(&samples, rate)
 }
 
-/// Crisp two-note rising bell chime (`E5 → B5`) for due-review nudges.
-pub fn synth_nudge_wav(requested_rate: u32) -> Result<Vec<u8>> {
+/// Stage 1 (0–30 s): crisp, clear rising bell chime (`E5 → B5`) with bright upper shimmer.
+pub fn synth_nudge_stage1_wav(requested_rate: u32) -> Result<Vec<u8>> {
     let rate = resolve_sample_rate(requested_rate);
     let mut pcm = Vec::new();
-    append_bell_tone(&mut pcm, rate, 659.25, 130, 0.55, false); // E5
-    append_silence(&mut pcm, rate, 35);
-    append_bell_tone(&mut pcm, rate, 987.77, 260, 0.65, false); // B5
+    append_bell_tone(&mut pcm, rate, 659.25, 120, 0.82); // E5
+    append_silence(&mut pcm, rate, 30);
+    append_bell_tone(&mut pcm, rate, 987.77, 230, 0.88); // B5
     encode_mono_wav(&pcm, rate)
 }
 
-/// Urgent double-tap alert (`A5 → D6`, repeated) when stalled >2 min mid-review (`FINISH x/n`).
-pub fn synth_mad_wav(requested_rate: u32) -> Result<Vec<u8>> {
+/// Stage 2 (30–90 s): loud, bright resonant triple-chirp (`1.76 → 2.35 → 2.64 kHz`).
+pub fn synth_nudge_stage2_wav(requested_rate: u32) -> Result<Vec<u8>> {
     let rate = resolve_sample_rate(requested_rate);
     let mut pcm = Vec::new();
-    for hit in 0..2 {
-        append_bell_tone(&mut pcm, rate, 880.0, 95, 0.72, true); // A5
-        append_silence(&mut pcm, rate, 25);
-        append_bell_tone(&mut pcm, rate, 1174.66, 125, 0.78, true); // D6
-        if hit == 0 {
-            append_silence(&mut pcm, rate, 85);
+    for (idx, freq) in [1760.0, 2349.32, 2637.02].iter().enumerate() {
+        append_harsh_pulse(&mut pcm, rate, *freq, *freq, 85, 0.92, 2.2);
+        if idx < 2 {
+            append_silence(&mut pcm, rate, 35);
+        }
+    }
+    encode_mono_wav(&pcm, rate)
+}
+
+/// Stage 3 (90 s+ or stalled mid-review): maximum-loudness full-scale 2.35–3.32 kHz dissonant
+/// warble bursts right in the tiny-speaker and human-ear sensitivity peak.
+pub fn synth_nudge_stage3_wav(requested_rate: u32) -> Result<Vec<u8>> {
+    let rate = resolve_sample_rate(requested_rate);
+    let mut pcm = Vec::new();
+    for hit in 0..3 {
+        let (f0, f1) = if hit % 2 == 0 {
+            (2349.32, 3135.96)
+        } else {
+            (2489.02, 3322.44)
+        };
+        append_harsh_pulse(&mut pcm, rate, f0, f1, 125, 0.98, 3.8);
+        if hit < 2 {
+            append_silence(&mut pcm, rate, 42);
         }
     }
     encode_mono_wav(&pcm, rate)
@@ -114,7 +131,7 @@ pub fn synth_done_wav(requested_rate: u32) -> Result<Vec<u8>> {
     let rate = resolve_sample_rate(requested_rate);
     let mut pcm = Vec::new();
     for (freq, ms) in [(523.25, 95u32), (659.25, 95), (783.99, 95), (1046.50, 260)] {
-        append_bell_tone(&mut pcm, rate, freq, ms, 0.58, false);
+        append_bell_tone(&mut pcm, rate, freq, ms, 0.72);
         append_silence(&mut pcm, rate, 18);
     }
     encode_mono_wav(&pcm, rate)
@@ -125,28 +142,61 @@ fn append_silence(out: &mut Vec<i16>, rate: u32, ms: u32) {
     out.resize(out.len() + n, 0);
 }
 
-fn append_bell_tone(out: &mut Vec<i16>, rate: u32, freq: f64, ms: u32, amp: f64, urgent: bool) {
+fn append_bell_tone(out: &mut Vec<i16>, rate: u32, freq: f64, ms: u32, amp: f64) {
     let n = (rate as usize * ms as usize) / 1000;
-    let attack = ((rate as usize * 4) / 1000).max(1) as f64;
-    let decay_k = if urgent { 3.2 } else { 5.0 };
+    let attack = ((rate as usize * 3) / 1000).max(1) as f64;
     let tau = std::f64::consts::TAU;
     for i in 0..n {
         let t = i as f64 / f64::from(rate);
         let frac = i as f64 / n.max(1) as f64;
-        let env = (i as f64 / attack).min(1.0) * (-decay_k * frac).exp();
+        let env = (i as f64 / attack).min(1.0) * (-4.0 * frac).exp();
         let tail_fade = if frac > 0.88 {
             ((1.0 - frac) / 0.12).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let wave = if urgent {
-            0.65 * (tau * freq * t).sin()
-                + 0.25 * (tau * freq * 2.0 * t).sin()
-                + 0.15 * (tau * freq * 3.0 * t).sin()
-        } else {
-            0.78 * (tau * freq * t).sin() + 0.22 * (tau * freq * 2.0 * t).sin()
-        };
+        let wave = 0.72 * (tau * freq * t).sin()
+            + 0.20 * (tau * freq * 2.0 * t).sin()
+            + 0.08 * (tau * freq * 3.0 * t).sin();
         let s = (wave * env * tail_fade * amp * f64::from(i16::MAX))
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.push(s);
+    }
+}
+
+/// High-RMS soft-clipped harmonic pulse (with optional rapid FM warble between `f0` and `f1`)
+/// engineered to cut through on a tiny desktop speaker without harsh digital wrap clipping.
+fn append_harsh_pulse(
+    out: &mut Vec<i16>,
+    rate: u32,
+    f0: f64,
+    f1: f64,
+    ms: u32,
+    amp: f64,
+    drive: f64,
+) {
+    let n = (rate as usize * ms as usize) / 1000;
+    let edge = ((rate as usize * 3) / 1000).max(1) as f64;
+    let tau = std::f64::consts::TAU;
+    let mut phase = 0.0_f64;
+    let norm = drive.tanh().max(0.01);
+    for i in 0..n {
+        let t = i as f64 / f64::from(rate);
+        // 32 Hz FM warble when f1 != f0 adds unmistakable auditory roughness.
+        let freq = if (f1 - f0).abs() > 1.0 {
+            let lfo = 0.5 + 0.5 * (tau * 32.0 * t).sin();
+            f0 + (f1 - f0) * lfo
+        } else {
+            f0
+        };
+        phase += tau * freq / f64::from(rate);
+        let raw = phase.sin() + 0.45 * (3.0 * phase).sin() + 0.25 * (2.0 * phase).sin();
+        let clipped = (drive * raw).tanh() / norm;
+        let fade_in = (i as f64 / edge).min(1.0);
+        let fade_out = ((n.saturating_sub(i)) as f64 / edge).min(1.0);
+        let env = fade_in.min(fade_out);
+        let s = (clipped * env * amp * f64::from(i16::MAX))
             .round()
             .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
         out.push(s);
@@ -217,6 +267,28 @@ mod tests {
     #[test]
     fn rejects_non_ogg_input() {
         assert!(ogg_opus_to_wav(b"not-ogg", 44_100).is_err());
+    }
+
+    #[test]
+    fn escalating_chimes_increase_in_rms_loudness() {
+        let rms = |wav: &[u8]| -> f64 {
+            let mut r = hound::WavReader::new(Cursor::new(wav)).expect("valid wav");
+            assert_eq!(r.spec().sample_rate, 44_100);
+            let samples: Vec<f64> = r
+                .samples::<i16>()
+                .map(|s| f64::from(s.unwrap()) / f64::from(i16::MAX))
+                .collect();
+            let active: Vec<f64> = samples.into_iter().filter(|s| s.abs() > 0.01).collect();
+            assert!(!active.is_empty());
+            (active.iter().map(|s| s * s).sum::<f64>() / active.len() as f64).sqrt()
+        };
+        let s1 = synth_nudge_stage1_wav(44_100).unwrap();
+        let s2 = synth_nudge_stage2_wav(44_100).unwrap();
+        let s3 = synth_nudge_stage3_wav(44_100).unwrap();
+        let done = synth_done_wav(44_100).unwrap();
+        assert!(rms(&s1) < rms(&s2), "stage 2 should be louder than stage 1");
+        assert!(rms(&s2) < rms(&s3), "stage 3 should be louder than stage 2");
+        assert!(rms(&done) > 0.05);
     }
 
     #[test]
