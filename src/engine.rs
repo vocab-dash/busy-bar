@@ -69,6 +69,7 @@ pub struct Engine {
     last_countdown_sec: Option<i64>,
     last_wick_state: Option<WickPixels>,
     yielded: bool,
+    away: bool,
     switch_pos: Option<u32>,
     in_other_app: bool,
     flash_bright: bool,
@@ -104,6 +105,7 @@ impl Engine {
             last_countdown_sec: None,
             last_wick_state: None,
             yielded: true,
+            away: false,
             switch_pos: None,
             in_other_app: false,
             flash_bright: true,
@@ -133,6 +135,7 @@ impl Engine {
 
     pub fn is_stalled_mid_session(&self) -> bool {
         !self.yielded
+            && !self.away
             && self
                 .state
                 .as_ref()
@@ -144,7 +147,7 @@ impl Engine {
     }
 
     pub fn is_nudging_alarm_active(&self) -> bool {
-        if self.yielded {
+        if self.yielded || self.away {
             return false;
         }
         let unanswered = self
@@ -156,6 +159,32 @@ impl Engine {
 
     pub fn is_yielded(&self) -> bool {
         self.yielded
+    }
+
+    pub async fn set_home(&mut self, home: bool) -> Result<()> {
+        let was_away = self.away;
+        self.away = !home;
+        if was_away == self.away {
+            return Ok(());
+        }
+        tracing::info!(home, "Home Assistant presence updated");
+        if self.away {
+            self.alarm_started = None;
+            self.chime_count = 0;
+            self.last_nudge_chime = None;
+            if !self.yielded {
+                self.redraw().await?;
+            }
+        } else if !self.yielded {
+            if self.is_nudging_alarm_active() {
+                self.alarm_started = Some(Instant::now());
+                self.chime_count = 0;
+                self.last_nudge_chime = None;
+            }
+            self.redraw().await?;
+            self.maybe_chime().await;
+        }
+        Ok(())
     }
 
     pub async fn init_switch_pos(&mut self) {
@@ -335,7 +364,7 @@ impl Engine {
     }
 
     pub async fn tick_1s(&mut self) -> Result<()> {
-        if self.yielded {
+        if self.yielded || self.away {
             return Ok(());
         }
         let Some(st) = self.state.clone() else {
@@ -587,7 +616,7 @@ impl Engine {
     }
 
     pub async fn step_delta(&mut self, delta: isize) -> Result<()> {
-        if self.yielded {
+        if self.yielded || self.away {
             return Ok(());
         }
         let Some(st) = self.state.clone() else {
@@ -847,6 +876,7 @@ impl Engine {
         // Every mode renders into the exact same `["front", "overlay_text", "back_blank"]` layout
         // so `BusybarClient::draw` updates in place with zero `DELETE` and zero screen flash.
         let (slot, overlay, led): (&'static str, _, Option<String>) = if !st.config.enabled
+            || self.away
             || self.outside_active_hours(&st)
         {
             let png = self

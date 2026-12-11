@@ -7,8 +7,9 @@ Standalone pure-Rust companion daemon (`vocab-dash-busybar`) connecting a **Flip
 - **Pure-Rust 72×16 LED rendering (`cosmic-text`):** Renders CJK, Kana, Hangul, Hebrew, Devanagari, Telugu, and Latin from system Noto fonts with script-tuned local-contrast sharpening and accent-colored definitions — no `rsvg-convert` subprocess needed.
 - **Local spoken audio (`ogg` + `opus` + `hound`):** Downloads raw `/audio/{lang}/{clip_id}.ogg` clips from Vocab Dash, decodes Ogg Opus → 44.1 kHz mono 16-bit PCM WAV via `libopus`, and plays them on the BUSY Bar speaker.
 - **Real-time `<1 s` SSE updates (`eventsource-stream`):** Subscribes to `/api/v1/busybar/events` so review progress updates immediately as you grade cards.
-- **Ambient countdown wick:** Subtle 1 px right-edge draining bar (`x=71`) transitioning smoothly from green → yellow → red with sub-pixel top-LED dimming. Hold the wheel (`OK`) to peek at the live `MM:SS` countdown and release to return; press `Back` or flip the mode switch to yield to other BUSY Bar apps.
-- **Due-review alarm:** Flashes high-contrast amber and chimes every 6 s until your first review (or hold `Start`/`OK` to snooze 5 min, max 3 times), switches to an emerald `done/target` progress bar, gets mad (flashing red `FINISH x/n` + red LED + 5 s chime) if you stall mid-session for > 2 min, and plays a completion chime on `target/target`.
+- **Ambient countdown bars:** Matching 1 px left & right draining bars (`x=0` and `x=71`) transitioning smoothly from green → yellow → red with sub-pixel top-LED dimming. Hold the wheel (`OK`) to peek at the live `MM:SS` countdown and release to return; flip to **Apps** and hold `Start/Stop` to launch, or press `Back` / switch away to yield.
+- **Escalating due-review alarm:** Flashes amber and escalates across 3 stages (crisp bell → resonant triple-chirp → 5 rotated high-RMS warble motifs with varied timing) until you grade a card or hold to snooze 5 min (max 3 times). Switches to a language-colored `done/target` progress bar, flashes red `FINISH x/n` if stalled 2–7 min (then gives up gracefully), and celebrates in emerald green on `target/target`.
+- **Home Assistant presence webhook (optional):** Run with `--presence-port 8765` (and optional `--presence-secret`) so Home Assistant can push `{"state": "home" | "not_home"}` to `POST /presence` without giving the companion any Home Assistant credentials.
 - **Blank rear OLED:** Keeps the 160×80 rear OLED dark (`#000000FF`).
 
 ## Quick start
@@ -37,10 +38,40 @@ cargo run --release -- --transport lan --busybar-url http://10.0.0.201 --busybar
 | `--busybar-url` | `BUSYBAR_URL` | per transport | Override BUSY Bar HTTP base URL |
 | `--busybar-token` | `BUSYBAR_TOKEN` | none | `X-API-Token` (LAN) or Bearer token (Cloud) |
 | `--poll-secs` | `BUSYBAR_POLL_SECS` | `30` | Fallback state poll interval |
-| `--audio-rate` | `BUSYBAR_AUDIO_RATE` | `24000` | Speaker WAV sample rate (`16000`, `24000`, `48000`) |
-| `--no-countdown` | `BUSYBAR_NO_COUNTDOWN` | `false` | Hide right-edge countdown wick |
-| `--no-nudge-sound` | `BUSYBAR_NO_NUDGE_SOUND` | `false` | Mute due-nudge repeating chime |
+| `--audio-rate` | `BUSYBAR_AUDIO_RATE` | `44100` | Speaker WAV sample rate (`16000`, `22050`, `44100`) |
+| `--no-countdown` | `BUSYBAR_NO_COUNTDOWN` | `false` | Hide edge countdown bars |
+| `--no-nudge-sound` | `BUSYBAR_NO_NUDGE_SOUND` | `false` | Mute due-nudge escalating alarm |
 | `--blank-outside-active-hours` | `BUSYBAR_BLANK_OUTSIDE_ACTIVE_HOURS` | `false` | Blank display outside active hours |
+| `--presence-port` | `BUSYBAR_PRESENCE_PORT` | none | TCP port for Home Assistant `POST /presence` webhooks |
+| `--presence-secret` | `BUSYBAR_PRESENCE_SECRET` | none | Optional `X-Presence-Secret` / `Bearer` token for `/presence` |
+
+## Home Assistant presence (zero HA credentials)
+
+Start with `--presence-port 8765 --presence-secret <secret>`, then add a `rest_command` and automation in Home Assistant:
+
+```yaml
+# configuration.yaml
+rest_command:
+  busybar_presence:
+    url: "http://<your-pc-ip>:8765/presence"
+    method: POST
+    headers:
+      X-Presence-Secret: "<secret>"
+    content_type: "application/json"
+    payload: '{"state": "{{ state }}"}'
+```
+
+```yaml
+# Automation: trigger on person.<you> state change
+alias: Sync Home Presence to Vocab Dash BUSY Bar
+triggers:
+  - trigger: state
+    entity_id: person.<you>
+actions:
+  - action: rest_command.busybar_presence
+    data:
+      state: "{{ states('person.<you>') }}"
+```
 
 ## License
 

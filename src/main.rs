@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 use vocab_dash_busybar::audio::{DEFAULT_SAMPLE_RATE, resolve_sample_rate};
 use vocab_dash_busybar::busybar::{BusybarClient, InputEvent, Transport};
 use vocab_dash_busybar::engine::{Engine, Options};
+use vocab_dash_busybar::presence::spawn_presence_server;
 use vocab_dash_busybar::server::VocabDashClient;
 
 /// Companion daemon connecting a Flipper BUSY Bar to your Vocab Dash account.
@@ -50,6 +51,12 @@ struct Cli {
     /// Blank both displays outside the configured active hours.
     #[arg(long, env = "BUSYBAR_BLANK_OUTSIDE_ACTIVE_HOURS")]
     blank_outside_active_hours: bool,
+    /// Optional TCP port for Home Assistant presence webhooks (`POST /presence`).
+    #[arg(long, env = "BUSYBAR_PRESENCE_PORT")]
+    presence_port: Option<u16>,
+    /// Optional shared secret required on presence webhooks (`X-Presence-Secret` / `Bearer`).
+    #[arg(long, env = "BUSYBAR_PRESENCE_SECRET")]
+    presence_secret: Option<String>,
 }
 
 #[tokio::main]
@@ -78,8 +85,12 @@ async fn main() -> Result<()> {
 
     let (sse_tx, mut sse_rx) = mpsc::channel::<()>(32);
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(64);
+    let (presence_tx, mut presence_rx) = mpsc::channel::<bool>(16);
     server.spawn_sse(sse_tx);
     bar.spawn_ws_listener(input_tx);
+    if let Some(port) = cli.presence_port {
+        spawn_presence_server(port, cli.presence_secret.clone(), presence_tx)?;
+    }
 
     let mut engine = Engine::new(server, bar, opts);
     engine.clear_display().await;
@@ -122,6 +133,11 @@ async fn main() -> Result<()> {
             Some(()) = sse_rx.recv() => {
                 if let Err(e) = engine.sync_state().await {
                     tracing::warn!("SSE sync failed: {e:#}");
+                }
+            }
+            Some(home) = presence_rx.recv() => {
+                if let Err(e) = engine.set_home(home).await {
+                    tracing::warn!("presence update failed: {e:#}");
                 }
             }
             Some(ev) = input_rx.recv() => match ev {

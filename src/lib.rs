@@ -4,5 +4,6 @@ pub mod audio;
 pub mod busybar;
 pub mod engine;
 pub mod model;
+pub mod presence;
 pub mod render;
 pub mod server;
