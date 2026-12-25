@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  caughtUpScreen, clock, countdownScreen, doneScreen, drawable, finishScreen, flashMs, messageScreen, moodAfter,
-  parseState, parseTime, phrase, place, progressScreen, reviewScreen, snoozeScreen, soundMs, wordScreen, type Letters, type Screen, type View,
+  caughtUpScreen, clock, countdownScreen, doneScreen, drawable, edgeBars, finishScreen, flashMs, messageScreen, moodAfter,
+  parseState, parseTime, phrase, progressScreen, reviewScreen, snoozeScreen, soundMs, staged, wordScreen, type Letters, type Screen, type View,
 } from "../src/logic.ts";
 
 const letters: Letters = JSON.parse(readFileSync(new URL("../src/letters.json", import.meta.url), "utf8"));
@@ -17,7 +17,7 @@ const raw = (over: any = {}) => ({
 });
 const state = parseState(raw(), NOW);
 const show = (spelling: string, view: View = "word", meaning = "study"): Screen =>
-  wordScreen(state, { spelling, reading: spelling, meaning }, view, letters, NOW);
+  wordScreen(state, { spelling, reading: spelling, meaning }, view, letters);
 const pictures = (s: Screen) => s.elements.filter((e) => e.type === "animation").length;
 
 test("timestamps of any precision", () => {
@@ -28,7 +28,8 @@ test("timestamps of any precision", () => {
 
 test("the countdown runs on the bar's clock", () => {
   assert.equal(state.offset, 10_123);
-  assert.equal(show("勉強").elements.find((e) => e.id === "barl")?.height, 8);
+  assert.equal(edgeBars(state, NOW).find((e) => e.id === "barl")?.height, 8);
+  assert.ok(show("勉強").bars);
   assert.ok(countdownScreen(state, NOW));
   assert.deepEqual([59, 900, 3600, 5400].map(clock), ["00:59", "15:00", "1h00", "1h30"]);
 });
@@ -41,36 +42,30 @@ test("an event keeps the words", () => {
   assert.equal(words.length, 1);
 });
 
-test("a new picture is read off the screen, then takes over from the old one", () => {
-  // What the bar would have: what is sent, the rest moved off the screen.
-  const bar: Record<string, any> = {};
-  const show = (...pictures: [string, string][]) => {
-    const { elements, loading } = place(pictures.map(([path, section]) =>
-      ({ id: "x", type: "animation", path, section, y: 2 })), (id) => bar[id]);
-    for (const e of loading) {
-      assert.ok(e.y === 200 && (!bar[e.id] || bar[e.id].y === 200), "never over what is on the screen");
-      // The bar reads a file again only when its path changes.
-      assert.ok(!bar[e.id] || bar[e.id].path !== e.path);
-    }
-    for (const id in bar) bar[id] = { ...bar[id], y: 200 };
-    for (const e of elements) bar[e.id] = e;
-    const on = Object.values(bar).filter((e) => e.y === 2);
-    assert.deepEqual(on.map((e) => [e.path.replace("//", "/"), e.section]), pictures);
-    return loading.length;
+test("the bar reads a scene's pictures off the screen, and again only when they change", () => {
+  const picture = (path: string, section: string) => ({ id: "x", type: "animation", path, section, y: 2 });
+  let stage = staged("a.", [picture("a/x.anim", "1")], {});
+  const next = (path: string, section: string) => {
+    const before = String(stage.files["a.x"].path);
+    stage = staged("a.", [picture(path, section)], stage.files);
+    const [on, off] = [JSON.parse(stage.on), JSON.parse(stage.off)];
+    assert.deepEqual([on.id, on.y, off.y, off.path, on.path.replace("//", "/"), on.section], ["a.x", 2, 200, on.path, path, section]);
+    return on.path !== before;
   };
-  assert.equal(show(["a/x.anim", "1"]), 1);
-  assert.equal(show(["a/x.anim", "1"]), 0);
-  assert.equal(show(["a/x.anim", "2"]), 1);
-  assert.equal(show(["a/x.anim", "1"]), 0, "both of a flashing pair stay read");
-  assert.equal(show(["a/x.anim", "3"]), 1);
-  assert.equal(show(["a/x.anim", "4"]), 1);
-  assert.equal(show(["a/y.anim", "4"]), 1);
+  assert.equal(next("a/x.anim", "1"), false);
+  assert.equal(next("a/x.anim", "2"), true);
+  assert.equal(next("a/x.anim", "2"), false);
+  assert.equal(next("a/x.anim", "3"), true);
+  assert.equal(next("a/y.anim", "3"), true);
+  // One it had before the scene now on it is still there, below the screen.
+  stage = staged("a.", [{ id: "t", type: "text" }], stage.files);
+  assert.equal(stage.files["a.x"].path, "a/y.anim");
 });
 
 test("no countdown with reminders off", () => {
   const off = parseState(raw({ config: { nudge_enabled: false } }), NOW);
   assert.equal(countdownScreen(off, NOW), null);
-  assert.ok(!wordScreen(off, off.words[0], "word", letters, NOW).elements.some((e) => e.id === "barl"));
+  assert.deepEqual(edgeBars(off, NOW), []);
 });
 
 test("it gets upset by degrees", () => {
@@ -125,7 +120,7 @@ test("every element is one the bar's API takes", () => {
   const many = parseState(raw({ nudge: { done: 40, target: 100 } }), NOW);
   const screens = [
     show("勉強"), show("ペット", "reading"), show("x", "meaning", "to go"), show("x", "meaning", "a much longer one"),
-    countdownScreen(state, NOW)!, caughtUpScreen(state, letters, NOW), messageScreen("Add your token"), snoozeScreen(1), snoozeScreen(4),
+    countdownScreen(state, NOW)!, caughtUpScreen(state, letters), messageScreen("Add your token"), snoozeScreen(1), snoozeScreen(4),
     ...[some, many].flatMap((s) => [progressScreen(s), doneScreen(s), reviewScreen(s, true), finishScreen(s, false)]),
   ];
   for (const { elements, led } of screens) {

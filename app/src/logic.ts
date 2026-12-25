@@ -45,9 +45,11 @@ export interface Letters {
 export type Rgb = [number, number, number];
 export type Element = { id: string; type: string; [key: string]: unknown };
 
+/** `bars` says whether the draining bars show beside it (`edgeBars`). */
 export interface Screen {
   elements: Element[];
   led: string;
+  bars?: boolean;
 }
 
 export const SNOOZE_MINS = 5;
@@ -199,44 +201,41 @@ const scrolling = (id: string, value: string, color: string, y = 8): Element => 
   scroll_start_delay: 2000, scroll_repeat_delay: 2000,
 });
 
-/** The bar starts a picture again only when its file changes. For another picture of the same file,
- * the path is spelled another way. */
-function respell(element: Element, shown: Element | undefined) {
-  if (element.type !== "animation" || !shown || shown.type !== "animation") return;
-  const before = String(shown.path);
-  const doubled = before.indexOf("//") >= 0;
-  if (before.replace("//", "/") !== element.path) return;
-  if ((shown.section === element.section) === doubled) element.path = String(element.path).replace("/", "//");
-}
-
-const samePicture = (a: Element | undefined, b: Element) =>
-  !!a && a.type === b.type && String(a.path).replace("//", "/") === b.path && a.section === b.section;
-
-/** Gives each picture one of two places, `id.a` and `id.b`. The bar shows white until it has read a
- * picture, so a new one is read off the screen (`loading`, to send first) in the place that isn't on
- * it, and then takes over from the old one. `shownAs` is what the bar has by id. */
-export function place(elements: Element[], shownAs: (id: string) => Element | undefined): { elements: Element[]; loading: Element[] } {
-  const loading: Element[] = [];
-  const placed = elements.map((element) => {
-    if (element.type !== "animation") return element;
-    const places = [`${element.id}.a`, `${element.id}.b`];
-    const has = places.filter((id) => samePicture(shownAs(id), element))[0];
-    if (has) return { ...element, id: has, path: shownAs(has)!.path };
-    const free = places.filter((id) => !shownAs(id) || shownAs(id)!.y === OFF_Y)[0];
-    const next = { ...element, id: free };
-    respell(next, shownAs(free));
-    loading.push(hide(next));
-    return next;
-  });
-  return { elements: placed, loading };
-}
-
 /** Below the screen. */
 const OFF_Y = 200;
 
 /** Off the screen: taking an element away and drawing the rest are two requests, and would blink. */
 export function hide(element: Element): Element {
   return { ...element, y: OFF_Y };
+}
+
+/** A scene ready to go on the screen: what to send to have it `on` or `off` it, as JSON, and which
+ * picture of which file each element has. */
+export interface Staged { on: string; off: string; files: Record<string, Element> }
+
+/**
+ * Readies `elements` under ids that start with `stage`, whose elements last had `before`.
+ *
+ * The bar shows a new picture as a white box until it has read it, so a scene is first sent `off` the
+ * screen and then moved. It reads a file again only when the path changes, so for another picture of
+ * the same file the path is spelled another way.
+ */
+export function staged(stage: string, elements: Element[], before: Record<string, Element>): Staged {
+  const on: string[] = [];
+  const off: string[] = [];
+  const files = { ...before };
+  for (const element of elements) {
+    const next: Element = { ...element, id: stage + element.id };
+    const had = before[next.id];
+    if (element.type === "animation" && had && String(had.path).replace("//", "/") === element.path) {
+      const doubled = String(had.path).indexOf("//") >= 0;
+      if ((had.section === element.section) === doubled) next.path = String(element.path).replace("/", "//");
+    }
+    if (element.type === "animation") files[next.id] = next;
+    on.push(JSON.stringify(next));
+    off.push(JSON.stringify(hide(next)));
+  }
+  return { on: on.join(), off: off.join(), files };
 }
 
 // ---------- Edge bars ----------
@@ -248,7 +247,7 @@ export function remaining(state: State, now: number): number | null {
 }
 
 /** One-pixel bars on both sides that drain, the top light dimming on its way out. */
-function edgeBars(state: State, now: number): Element[] {
+export function edgeBars(state: State, now: number): Element[] {
   const left = remaining(state, now);
   if (left === null) return [];
   const exact = Math.min(1, left / state.span) * 16;
@@ -394,14 +393,14 @@ export function plain(value: string): string {
 
 // ---------- Screens ----------
 
-export function wordScreen(state: State, word: Word, view: View, letters: Letters, now: number): Screen {
+export function wordScreen(state: State, word: Word, view: View, letters: Letters): Screen {
   let value = view === "reading" ? word.reading : view === "meaning" ? word.meaning : word.spelling;
   if (value === "") value = word.spelling;
   if (!drawable(value)) {
     value = word.meaning || "?";
     view = "meaning";
   }
-  const elements = edgeBars(state, now);
+  const elements: Element[] = [];
   const color = view === "word" ? WHITE : view === "reading" ? CYAN : state.accent;
   if (view === "meaning") {
     value = plain(value);
@@ -415,15 +414,16 @@ export function wordScreen(state: State, word: Word, view: View, letters: Letter
       ? scrolling("scroll", `${value}   `, hex(color))
       : text("plain", value, "global", hex(color), 36, 8, "center")]));
   }
-  return { elements, led: BLACK };
+  return { elements, led: BLACK, bars: true };
 }
 
-export function caughtUpScreen(state: State, letters: Letters, now: number): Screen {
+export function caughtUpScreen(state: State, letters: Letters): Screen {
   const value = "ALL CAUGHT UP";
   const drawn = latinWord(value, state.accent, letters);
   return {
-    elements: [...edgeBars(state, now), ...(drawn || [scrolling("scroll", value, hex(state.accent))])],
+    elements: drawn || [scrolling("scroll", value, hex(state.accent))],
     led: BLACK,
+    bars: true,
   };
 }
 
@@ -458,11 +458,12 @@ export function countdownScreen(state: State, now: number): Screen | null {
   const width = rows[0].length;
   const color = hex(countdownColor(Math.min(1, left / state.span))).slice(0, 7);
   return {
-    elements: [...edgeBars(state, now), {
+    elements: [{
       id: "clock", type: "xpmbitmap", x: 2 + Math.floor((68 - width) / 2), y: 3, z_index: 5, align: "top_left",
       data: `! XPM2\n${width} 9 2 1\n. c none\n# c ${color}\n${rows.join("\n")}`,
     }],
     led: BLACK,
+    bars: true,
   };
 }
 

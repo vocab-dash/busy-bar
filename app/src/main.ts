@@ -3,9 +3,9 @@
 import manifest from "./appmeta/manifest.json";
 import letters from "./letters.json";
 import {
-  caughtUpScreen, CELEBRATE_MS, countdownScreen, doneScreen, finishScreen, FLASH_MS, FLASH_REVIEWED_MS, flashMs, hide,
-  MAX_SNOOZES, messageScreen, moodAfter, parseState, PATIENCE_MS, phrase, progressScreen, place, reviewScreen, SNOOZE_MINS, snoozeScreen, soundMs,
-  STALL_GIVE_UP_MS, STALL_MS, wordScreen, type Element, type Note, type Screen, type State, type View,
+  caughtUpScreen, CELEBRATE_MS, countdownScreen, doneScreen, edgeBars, finishScreen, FLASH_MS, FLASH_REVIEWED_MS, flashMs, hide,
+  MAX_SNOOZES, messageScreen, moodAfter, parseState, PATIENCE_MS, phrase, progressScreen, remaining, reviewScreen, SNOOZE_MINS, snoozeScreen, soundMs, staged,
+  STALL_GIVE_UP_MS, STALL_MS, wordScreen, type Element, type Note, type Screen, type Staged, type State, type View, type Word,
 } from "./logic.ts";
 
 const APP = manifest.id;
@@ -14,11 +14,13 @@ const BAR = `http://${__BUSY_ADDR__}/api`;
 const POLL_MS = 10_000;
 /** In a session, and for a while after anything changes: one request after another. */
 const POLL_LIVELY_MS = 250;
+/** Each request to the server keeps the bar busy, and the flashing uneven. */
+const POLL_ALARM_MS = 1_000;
 const LIVELY_MS = 120_000;
 /** From a reply's headers until its body is surely in. See `body`. */
 const BODY_MS = 200;
 /** For the bar to read pictures just sent, off the screen. */
-const LOAD_MS = 50;
+const READ_MS = 50;
 const CHECK_MS = 2_000;
 const NOTICE_MS = 1_500;
 
@@ -67,15 +69,33 @@ let stayOn = false;
 /** Something else has the screen: the companion, most likely. This keeps quiet until it's gone. */
 let covered = false;
 let notice: { count: number; until: number } | null = null;
-/** What the bar has: each element as sent, by id. */
-let shown: Record<string, { sent: string; element: Element }> = {};
-let shownLed = "";
+/** Something the screen can show. Working out what it's made of takes the bar's script engine most of
+ * 50 ms, so `make` runs once, and `key` tells whether a stage already has it. */
+interface Scene { key: string; make: () => Screen }
+
+/** The bar holds several scenes at once, one on the screen and the rest below it with their pictures
+ * read, so that going to one of them is a single request put together from ready strings. */
+interface Stage extends Staged { id: string; key: string; led: string; bars: boolean; used: number; readAt: number }
+const emptyStage = (id: string): Stage =>
+  ({ id, key: "", on: "", off: "", files: {}, led: "", bars: false, used: 0, readAt: 0 });
+/** For the word shown, three the wheel may bring, its other view, and a reminder's two flashes. */
+const STAGES = ["a.", "b.", "c.", "d.", "e.", "f.", "g."];
+let stages = STAGES.map(emptyStage);
+let onScreen: Stage | null = null;
+/** A request failed or was refused, so what the bar has isn't known. */
+let unsure = false;
+let uses = 0;
+/** The draining bars as the bar has them, by id. */
+let bars: Record<string, { sent: string; element: Element }> = {};
+let barsAt = 0;
+/** Which way the wheel last turned. */
+let turning = 1;
 
 /** The back screen stays dark. */
-const BACK: Element = {
+const BACK = JSON.stringify({
   id: "back", type: "rectangle", display: "back", x: 0, y: 0, width: 160, height: 80, align: "top_left",
   radius: 0, fill: "solid", fill_colors: ["#000000FF"], border_width: 0,
-};
+});
 
 const report = (what: string, err: unknown) =>
   console.error(`${APP}: ${what}: ${err instanceof Error ? err.message : String(err)}`);
@@ -96,62 +116,150 @@ async function bar(method: string, path: string, content?: unknown): Promise<Res
   const res = await fetch(`${BAR}/${path}`, {
     method,
     headers: { "Content-Type": "application/json" },
-    body: content === undefined ? undefined : JSON.stringify(content),
+    body: content === undefined || typeof content === "string" ? content as string | undefined : JSON.stringify(content),
   });
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
   return res;
 }
 
-/** Sends the elements that changed; sending an unchanged one again would restart its scrolling.
- * One request at a time: what comes up meanwhile is drawn as soon as it's back. */
-async function show(screen: Screen) {
+/** Draws elements given as JSON. */
+const draw = (elements: string[], led?: string) =>
+  bar("POST", "display/draw", `{"application_name":"${APP}","priority":${priority},"elements":[${
+    elements.filter((e) => e !== "").join()}]${led === undefined ? "" : `,"led_notification_color":"${led}"`}}`);
+
+/** The bar has nothing of this any more: something else took the screen. */
+function forget() {
+  stages = STAGES.map(emptyStage);
+  onScreen = null;
+  unsure = false;
+  bars = {};
+  barsAt = 0;
+}
+
+const stageWith = (key: string) => stages.filter((stage) => stage.key === key)[0];
+
+/** Puts a scene on the stage unused for longest, off the screen, and has the bar read its pictures. */
+async function prepare(scene: Scene): Promise<Stage> {
+  let stage = stages.filter((s) => s !== onScreen)[0];
+  for (const s of stages) if (s !== onScreen && s.used < stage.used) stage = s;
+  const { elements, led, bars } = scene.make();
+  // Not found by its key until the bar has it.
+  stage.key = "";
+  Object.assign(stage, staged(stage.id, elements, stage.files), { led, bars: !!bars, used: ++uses });
+  if (elements.some((e) => e.type === "animation")) {
+    await draw([BACK, stage.off]);
+    stage.readAt = Date.now() + READ_MS;
+  }
+  stage.key = scene.key;
+  return stage;
+}
+
+/** The draining bars that differ from what the bar has, and what it has after. */
+function barsNow(on: boolean, now: number): { changed: string[]; after: typeof bars; at: number } {
+  if (on && now - barsAt < 1_000) return { changed: [], after: bars, at: barsAt };
+  const after: typeof bars = {};
+  const changed: string[] = [];
+  for (const element of on && state ? edgeBars(state, now) : []) after[element.id] = { sent: JSON.stringify(element), element };
+  for (const id in bars) {
+    if (after[id]) continue;
+    const element = hide(bars[id].element);
+    after[id] = { sent: JSON.stringify(element), element };
+  }
+  for (const id in after) if (!bars[id] || bars[id].sent !== after[id].sent) changed.push(after[id].sent);
+  return { changed, after, at: on ? now : 0 };
+}
+
+/** One request at a time: what comes up meanwhile is drawn as soon as it's back. */
+async function show(scene: Scene) {
   if (stopped) return;
   if (drawing) {
     redrawNeeded = true;
     return;
   }
-  const { elements, loading } = place([BACK, ...screen.elements], (id) => shown[id] && shown[id].element);
-  const next: typeof shown = {};
-  for (const element of elements) next[element.id] = { sent: JSON.stringify(element), element };
-  for (const id in shown) {
-    if (next[id]) continue;
-    const element = hide(shown[id].element);
-    next[id] = { sent: JSON.stringify(element), element };
-  }
-  let changed = Object.keys(next).filter((id) => !shown[id] || shown[id].sent !== next[id].sent);
-  if (changed.length === 0 && screen.led === shownLed) {
+  let stage = stageWith(scene.key);
+  const now = Date.now();
+  if (stage && stage === onScreen && !unsure) {
+    const { changed, at } = barsNow(stage.bars, now);
+    if (changed.length === 0) barsAt = at;
     // Now and then all the same, to notice when something else takes the screen.
-    if (Date.now() - drawnAt < CHECK_MS) return;
-    changed = ["back"];
+    if (changed.length === 0 && now - drawnAt < CHECK_MS) return void readAhead();
   }
   drawing = true;
   try {
-    if (loading.length > 0) {
-      await bar("POST", "display/draw", { application_name: APP, priority, elements: [BACK, ...loading] });
-      await new Promise<void>((done) => setTimeout(done, LOAD_MS));
-      if (stopped) return;
+    if (unsure) {
+      // From nothing, then. It complains if it already is.
+      await bar("DELETE", "display/draw", { application_name: APP }).catch(() => {});
+      forget();
+      stage = undefined!;
     }
-    await bar("POST", "display/draw", {
-      application_name: APP,
-      priority,
-      elements: (changed.length > 0 ? changed : ["back"]).map((id) => next[id].element),
-      led_notification_color: screen.led,
-    });
-    shown = next;
-    shownLed = screen.led;
+    if (!stage) stage = await prepare(scene);
+    const wait = stage.readAt - Date.now();
+    if (wait > 0) await new Promise<void>((done) => setTimeout(done, wait));
+    if (stopped) return;
+    const { changed, after, at } = barsNow(stage.bars, Date.now());
+    const elements = [BACK, ...changed];
+    if (stage !== onScreen) elements.push(onScreen ? onScreen.off : "", stage.on);
+    await draw(elements, stage.led);
+    bars = after;
+    barsAt = at;
+    onScreen = stage;
+    stage.used = ++uses;
     covered = false;
   } catch (err) {
     covered = String(err).indexOf("HTTP 409") >= 0;
     if (!covered) report("draw", err);
-    // Unknown what got through, so send it all next time, old pictures too, to have them off.
-    shown = { ...shown, ...next };
-    for (const id in shown) shown[id] = { sent: "", element: shown[id].element };
+    unsure = true;
   }
   drawnAt = Date.now();
   drawing = false;
   if (redrawNeeded) {
     redrawNeeded = false;
     redraw();
+  } else if (!covered) readAhead();
+}
+
+const noticeScene = (count: number): Scene => ({ key: `notice${count}`, make: () => snoozeScreen(count) });
+
+/** What the wheel would bring next, and a press; in a reminder, a hold. */
+function scenesAhead(): Scene[] {
+  const s = state;
+  if (!s || !s.enabled || problem || peeking) return [];
+  if (alarm(s, Date.now())) return [noticeScene(snoozes + 1)];
+  if (s.words.length === 0) return [];
+  if (!onScreen || onScreen.key !== wordScene(s, s.words[wordIndex], view).key) return [];
+  const at = (by: number) => s.words[(wordIndex + by + 2 * s.words.length) % s.words.length];
+  return [
+    wordScene(s, at(turning), "word"), wordScene(s, at(2 * turning), "word"), wordScene(s, at(-turning), "word"),
+    wordScene(s, at(0), viewAfter(at(0), view)),
+  ];
+}
+
+/** Prepares those while nothing else is asked of the bar. */
+async function readAhead() {
+  if (unsure || drawing || stopped) return;
+  const ahead = scenesAhead();
+  const missing: Scene[] = [];
+  for (const scene of ahead) {
+    const stage = stageWith(scene.key);
+    // So that none makes room for another.
+    if (stage) stage.used = ++uses;
+    else missing.push(scene);
+  }
+  for (const scene of missing) {
+    if (stageWith(scene.key)) continue;
+    drawing = true;
+    try {
+      await prepare(scene);
+    } catch {
+      // The next draw finds out why.
+      unsure = true;
+    }
+    drawing = false;
+    if (redrawNeeded) {
+      redrawNeeded = false;
+      return redraw();
+    }
+    if (unsure || stopped) return;
   }
 }
 
@@ -164,7 +272,7 @@ async function checkPower() {
     // The bar takes a lower priority only from an app that isn't on the screen.
     if (next < priority && !covered) await bar("DELETE", "display/draw", { application_name: APP });
     priority = next;
-    shown = {};
+    forget();
     redraw();
   } catch (err) {
     report("power", err);
@@ -245,7 +353,9 @@ async function ask(method: string, path: string, content?: unknown) {
       problem = "This token no longer works. Make a new one in Vocab Dash, Settings, BUSY Bar";
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    apply(parseState(JSON.parse(await body(res)), Date.now()));
+    const next = parseState(JSON.parse(await body(res)), Date.now());
+    // Snoozed meanwhile, which the server is about to hear: its reminder is over here already.
+    if (!snoozeWaiting) apply(next);
     failures = 0;
   } catch (err) {
     failures++;
@@ -254,15 +364,15 @@ async function ask(method: string, path: string, content?: unknown) {
     if (!connected || (state && failures >= 10)) problem = "Can't reach Vocab Dash. Trying again";
   }
   const lively = (state && state.mode === "nudging") || Date.now() < livelyUntil;
-  const wait = failures > 0 ? POLL_MS : lively && !covered ? POLL_LIVELY_MS : POLL_MS;
+  const wait = failures > 0 ? POLL_MS : !lively || covered ? POLL_MS : state && alarm(state, Date.now()) ? POLL_ALARM_MS : POLL_LIVELY_MS;
   nextPoll = Date.now() + Math.min(300_000, wait * Math.pow(2, Math.min(failures, 4)));
   polling = false;
   if (snoozeWaiting) {
     snoozeWaiting = false;
     sendSnooze();
-  } else if (wait === POLL_LIVELY_MS) {
+  } else if (wait < POLL_MS) {
     // Not at the next tick, which may be most of a second away.
-    setTimeout(poll, POLL_LIVELY_MS);
+    setTimeout(poll, wait);
   }
 }
 
@@ -280,27 +390,39 @@ function alarm(s: State, now: number): { since: number; stalled: boolean } | nul
   return idle >= STALL_MS && idle < STALL_GIVE_UP_MS ? { since: 0, stalled: true } : null;
 }
 
-function screen(s: State, now: number): Screen {
-  if (!s.enabled) return { elements: [], led: "#000000FF" };
+const wordScene = (s: State, word: Word, v: View): Scene => ({
+  key: `${v}|${word.spelling}|${word.reading}|${word.meaning}|${s.accent.join()}`,
+  make: () => wordScreen(s, word, v, letters),
+});
+
+function scene(s: State, now: number): Scene {
+  if (!s.enabled) return { key: "off", make: () => ({ elements: [], led: "#000000FF" }) };
   const ringing = alarm(s, now);
-  if (notice && now < notice.until) return snoozeScreen(notice.count);
-  if (ringing) return ringing.stalled ? finishScreen(s, bright) : reviewScreen(s, bright);
-  if (s.mode === "nudging" && now - progressAt < STALL_GIVE_UP_MS) return progressScreen(s, bright);
-  if (now < celebrateUntil) return doneScreen(s);
+  const at = `${s.done}/${s.target}|${bright}`;
+  if (notice && now < notice.until) return noticeScene(notice.count);
+  if (ringing) {
+    return ringing.stalled ? { key: `finish${at}`, make: () => finishScreen(s, bright) } : { key: `review${at}`, make: () => reviewScreen(s, bright) };
+  }
+  if (s.mode === "nudging" && now - progressAt < STALL_GIVE_UP_MS) {
+    return { key: `at${at}|${s.accent.join()}`, make: () => progressScreen(s, bright) };
+  }
+  if (now < celebrateUntil) return { key: `done${s.target}`, make: () => doneScreen(s) };
   if (peeking) {
     const countdown = countdownScreen(s, now);
-    if (countdown) return countdown;
+    if (countdown) return { key: `count${remaining(s, now)}`, make: () => countdown };
     peeking = false;
   }
-  if (s.words.length === 0) return caughtUpScreen(s, letters, now);
-  return wordScreen(s, s.words[wordIndex], view, letters, now);
+  if (s.words.length === 0) return { key: `caught|${s.accent.join()}`, make: () => caughtUpScreen(s, letters) };
+  return wordScene(s, s.words[wordIndex], view);
 }
 
 function redraw() {
   // Asked again only every few seconds while something else has the screen.
   if (covered && Date.now() - drawnAt < CHECK_MS) return;
-  if (problem) show(messageScreen(problem));
-  else if (state) show(screen(state, Date.now()));
+  if (problem) {
+    const message = problem;
+    show({ key: `message|${message}`, make: () => messageScreen(message) });
+  } else if (state) show(scene(state, Date.now()));
 }
 
 /** How long until the light changes, less the less time is left; `null` when it doesn't flash. */
@@ -359,15 +481,19 @@ function step(by: number) {
   wordSince = Date.now();
   peeking = false;
   view = "word";
+  if (by !== 0) turning = by > 0 ? 1 : -1;
   if (state && state.words.length > 0) wordIndex = (wordIndex + by + state.words.length) % state.words.length;
   redraw();
 }
+
+const viewAfter = (word: Word, from: View): View =>
+  from === "word" && word.reading && word.reading !== word.spelling ? "reading" : from === "meaning" ? "word" : "meaning";
 
 function cycleView() {
   const word = state && state.words[wordIndex];
   if (!word) return;
   peeking = false;
-  view = view === "word" && word.reading && word.reading !== word.spelling ? "reading" : view === "meaning" ? "word" : "meaning";
+  view = viewAfter(word, view);
   wordSince = Date.now();
   redraw();
 }
