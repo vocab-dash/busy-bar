@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   caughtUpScreen, clock, countdownScreen, doneScreen, drawable, finishScreen, flashMs, messageScreen, moodAfter,
-  parseState, parseTime, phrase, progressScreen, respell, reviewScreen, snoozeScreen, soundMs, wordScreen, type Letters, type Screen, type View,
+  parseState, parseTime, phrase, place, progressScreen, reviewScreen, snoozeScreen, soundMs, wordScreen, type Letters, type Screen, type View,
 } from "../src/logic.ts";
 
 const letters: Letters = JSON.parse(readFileSync(new URL("../src/letters.json", import.meta.url), "utf8"));
@@ -41,15 +41,30 @@ test("an event keeps the words", () => {
   assert.equal(words.length, 1);
 });
 
-test("another picture of the same file is spelled another way, and the same one kept", () => {
-  const at = (path: string, section: string): any => ({ id: "c0", type: "animation", path, section });
-  const next = (e: any, before: any) => (respell(e, before), e.path);
-  assert.equal(next(at("a/x.anim", "1"), undefined), "a/x.anim");
-  assert.equal(next(at("a/x.anim", "1"), at("a/x.anim", "1")), "a/x.anim");
-  assert.equal(next(at("a/x.anim", "2"), at("a/x.anim", "1")), "a//x.anim");
-  assert.equal(next(at("a/x.anim", "2"), at("a//x.anim", "2")), "a//x.anim");
-  assert.equal(next(at("a/x.anim", "3"), at("a//x.anim", "2")), "a/x.anim");
-  assert.equal(next(at("a/y.anim", "3"), at("a//x.anim", "2")), "a/y.anim");
+test("a new picture is read off the screen, then takes over from the old one", () => {
+  // What the bar would have: what is sent, the rest moved off the screen.
+  const bar: Record<string, any> = {};
+  const show = (...pictures: [string, string][]) => {
+    const { elements, loading } = place(pictures.map(([path, section]) =>
+      ({ id: "x", type: "animation", path, section, y: 2 })), (id) => bar[id]);
+    for (const e of loading) {
+      assert.ok(e.y === 200 && (!bar[e.id] || bar[e.id].y === 200), "never over what is on the screen");
+      // The bar reads a file again only when its path changes.
+      assert.ok(!bar[e.id] || bar[e.id].path !== e.path);
+    }
+    for (const id in bar) bar[id] = { ...bar[id], y: 200 };
+    for (const e of elements) bar[e.id] = e;
+    const on = Object.values(bar).filter((e) => e.y === 2);
+    assert.deepEqual(on.map((e) => [e.path.replace("//", "/"), e.section]), pictures);
+    return loading.length;
+  };
+  assert.equal(show(["a/x.anim", "1"]), 1);
+  assert.equal(show(["a/x.anim", "1"]), 0);
+  assert.equal(show(["a/x.anim", "2"]), 1);
+  assert.equal(show(["a/x.anim", "1"]), 0, "both of a flashing pair stay read");
+  assert.equal(show(["a/x.anim", "3"]), 1);
+  assert.equal(show(["a/x.anim", "4"]), 1);
+  assert.equal(show(["a/y.anim", "4"]), 1);
 });
 
 test("no countdown with reminders off", () => {

@@ -4,7 +4,7 @@ import manifest from "./appmeta/manifest.json";
 import letters from "./letters.json";
 import {
   caughtUpScreen, CELEBRATE_MS, countdownScreen, doneScreen, finishScreen, FLASH_MS, FLASH_REVIEWED_MS, flashMs, hide,
-  MAX_SNOOZES, messageScreen, moodAfter, parseState, PATIENCE_MS, phrase, progressScreen, respell, reviewScreen, SNOOZE_MINS, snoozeScreen, soundMs,
+  MAX_SNOOZES, messageScreen, moodAfter, parseState, PATIENCE_MS, phrase, progressScreen, place, reviewScreen, SNOOZE_MINS, snoozeScreen, soundMs,
   STALL_GIVE_UP_MS, STALL_MS, wordScreen, type Element, type Note, type Screen, type State, type View,
 } from "./logic.ts";
 
@@ -17,6 +17,8 @@ const POLL_LIVELY_MS = 250;
 const LIVELY_MS = 120_000;
 /** From a reply's headers until its body is surely in. See `body`. */
 const BODY_MS = 200;
+/** For the bar to read pictures just sent, off the screen. */
+const LOAD_MS = 50;
 const CHECK_MS = 2_000;
 const NOTICE_MS = 1_500;
 
@@ -108,11 +110,9 @@ async function show(screen: Screen) {
     redrawNeeded = true;
     return;
   }
+  const { elements, loading } = place([BACK, ...screen.elements], (id) => shown[id] && shown[id].element);
   const next: typeof shown = {};
-  for (const element of [BACK, ...screen.elements]) {
-    respell(element, shown[element.id] && shown[element.id].element);
-    next[element.id] = { sent: JSON.stringify(element), element };
-  }
+  for (const element of elements) next[element.id] = { sent: JSON.stringify(element), element };
   for (const id in shown) {
     if (next[id]) continue;
     const element = hide(shown[id].element);
@@ -126,6 +126,11 @@ async function show(screen: Screen) {
   }
   drawing = true;
   try {
+    if (loading.length > 0) {
+      await bar("POST", "display/draw", { application_name: APP, priority, elements: [BACK, ...loading] });
+      await new Promise<void>((done) => setTimeout(done, LOAD_MS));
+      if (stopped) return;
+    }
     await bar("POST", "display/draw", {
       application_name: APP,
       priority,
@@ -138,8 +143,9 @@ async function show(screen: Screen) {
   } catch (err) {
     covered = String(err).indexOf("HTTP 409") >= 0;
     if (!covered) report("draw", err);
-    // Unknown what got through, so send it all next time.
-    shown = {};
+    // Unknown what got through, so send it all next time, old pictures too, to have them off.
+    shown = { ...shown, ...next };
+    for (const id in shown) shown[id] = { sent: "", element: shown[id].element };
   }
   drawnAt = Date.now();
   drawing = false;

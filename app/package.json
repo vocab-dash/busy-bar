@@ -1,7 +1,7 @@
 {
   "name": "vocab-dash-bar-app",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Vocab Dash review countdown and reminders, running on the BUSY Bar itself",
   "author": "Vocab Dash",
   "license": "MIT",

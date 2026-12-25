@@ -202,7 +202,7 @@ const scrolling = (id: string, value: string, color: string, y = 8): Element => 
 
 /** The bar starts a picture again only when its file changes. For another picture of the same file,
  * the path is spelled another way. */
-export function respell(element: Element, shown: Element | undefined) {
+function respell(element: Element, shown: Element | undefined) {
   if (element.type !== "animation" || !shown || shown.type !== "animation") return;
   const before = String(shown.path);
   const doubled = before.indexOf("//") >= 0;
@@ -210,9 +210,34 @@ export function respell(element: Element, shown: Element | undefined) {
   if ((shown.section === element.section) === doubled) element.path = String(element.path).replace("/", "//");
 }
 
+const samePicture = (a: Element | undefined, b: Element) =>
+  !!a && a.type === b.type && String(a.path).replace("//", "/") === b.path && a.section === b.section;
+
+/** Gives each picture one of two places, `id.a` and `id.b`. The bar shows white until it has read a
+ * picture, so a new one is read off the screen (`loading`, to send first) in the place that isn't on
+ * it, and then takes over from the old one. `shownAs` is what the bar has by id. */
+export function place(elements: Element[], shownAs: (id: string) => Element | undefined): { elements: Element[]; loading: Element[] } {
+  const loading: Element[] = [];
+  const placed = elements.map((element) => {
+    if (element.type !== "animation") return element;
+    const places = [`${element.id}.a`, `${element.id}.b`];
+    const has = places.filter((id) => samePicture(shownAs(id), element))[0];
+    if (has) return { ...element, id: has, path: shownAs(has)!.path };
+    const free = places.filter((id) => !shownAs(id) || shownAs(id)!.y === OFF_Y)[0];
+    const next = { ...element, id: free };
+    respell(next, shownAs(free));
+    loading.push(hide(next));
+    return next;
+  });
+  return { elements: placed, loading };
+}
+
+/** Below the screen. */
+const OFF_Y = 200;
+
 /** Off the screen: taking an element away and drawing the rest are two requests, and would blink. */
 export function hide(element: Element): Element {
-  return { ...element, y: 200 };
+  return { ...element, y: OFF_Y };
 }
 
 // ---------- Edge bars ----------

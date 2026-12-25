@@ -21,6 +21,9 @@ npm run build          # dist/com.vocabdash.bar.tgz
 npm run app:install    # over USB; or upload the .tgz in the bar's web page, Apps, Add app
 ```
 
+Close the app on the bar before installing a new version: firmware 1.6.2 refuses to install over an
+open one, and leaves the old one uninstalled.
+
 1. In Vocab Dash, open Settings, BUSY Bar and make a device token (`vdu_...`).
 2. Open the bar's web page (http://10.0.4.20 over USB), then Apps, Vocab Dash, Settings, and paste it.
 3. On the bar, switch to Apps, choose Vocab Dash and press Start.
