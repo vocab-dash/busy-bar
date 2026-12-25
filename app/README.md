@@ -53,7 +53,7 @@ the server.
 
 ## Development
 
-Firmware 1.5.1 has a bug that shapes how the app talks to the server: closing an app from outside
+Firmware 1.5.1 to 1.6.2 has a bug that shapes how the app talks to the server: closing an app from outside
 (the switch, the web page) while it's reading a reply's body leaves the script engine dead, and the
 bar shows "JS fatal error, restart device" until it's restarted. So the app doesn't use the server's
 event stream, and reads a body only once it's all there (`body` in `src/main.ts`). The firmware's

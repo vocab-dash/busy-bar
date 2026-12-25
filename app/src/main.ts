@@ -79,7 +79,7 @@ const report = (what: string, err: unknown) =>
   console.error(`${APP}: ${what}: ${err instanceof Error ? err.message : String(err)}`);
 
 /**
- * Reads a reply once all of it has come. Firmware 1.5.1 stops every app until the bar is restarted
+ * Reads a reply once all of it has come. Firmware up to 1.6.2 stops every app until the bar is restarted
  * ("JS fatal error") if one is closed from outside, by the switch or the web page, while a read is
  * waiting for data; waiting for a reply's headers or on a timer is safe. So nothing here holds a
  * stream open, and a body nobody needs isn't read.
