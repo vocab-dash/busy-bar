@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  caughtUpScreen, chime, clock, countdownScreen, doneScreen, drawable, finishScreen, messageScreen, moodAfter,
-  parseState, parseTime, progressScreen, respell, reviewScreen, snoozeScreen, wordScreen, type Letters, type Screen, type View,
+  caughtUpScreen, clock, countdownScreen, doneScreen, drawable, finishScreen, flashMs, messageScreen, moodAfter,
+  parseState, parseTime, phrase, progressScreen, respell, reviewScreen, snoozeScreen, soundMs, wordScreen, type Letters, type Screen, type View,
 } from "../src/logic.ts";
 
 const letters: Letters = JSON.parse(readFileSync(new URL("../src/letters.json", import.meta.url), "utf8"));
@@ -60,8 +60,25 @@ test("no countdown with reminders off", () => {
 
 test("it gets upset by degrees", () => {
   assert.deepEqual([0, 29_999, 30_000, 89_999, 90_000].map(moodAfter), [0, 0, 1, 1, 2]);
-  assert.deepEqual([0, 1].map((m) => chime(m as 0 | 1, 0).file), ["ask.snd", "impatient.snd"]);
-  assert.ok(chime(2, 0).gap < chime(1, 0).gap);
+  const heard = new Set<string>();
+  for (const [mood, kinds] of [[0, /^bell/], [1, /^chirp/], [2, /^(beep|blip|whoop|buzz|clash)/]] as const) {
+    const waits: number[] = [];
+    for (let i = 0; i < 300; i++) {
+      const notes = phrase(mood);
+      assert.ok(notes.length > 0 && notes.every((n) => kinds.test(n.name) && soundMs(n.name) > 50));
+      assert.ok(notes.every((n, j) => j === 0 || n.name !== notes[j - 1].name));
+      waits.push(notes[notes.length - 1].rest);
+      if (mood === 2) heard.add(notes.map((n) => n.name).join());
+    }
+    // An upset alarm hardly pauses.
+    waits.sort((a, b) => a - b);
+    assert.ok(mood === 2 ? waits[150] < 700 : waits[0] > 3_000);
+  }
+  assert.ok(heard.size > 150);
+  // The less time is left the faster, up to three flashes a second.
+  const flashes = [1, 0.75, 0.5, 0.25, 0, -1].map((left) => flashMs(left, 750));
+  assert.deepEqual([flashes[0], flashes[4], flashes[5]], [750, 170, 170]);
+  assert.ok(flashes.slice(1, 5).every((ms, i) => ms < flashes[i]));
 });
 
 test("words use the drawn letters, and others the bar's font", () => {

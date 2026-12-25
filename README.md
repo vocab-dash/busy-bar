@@ -11,7 +11,7 @@ No computer to run it on? [`app/`](./app/README.md) is a smaller version that ru
 - **Local spoken audio (`ogg` + `opus` + `hound`):** Downloads raw `/audio/{lang}/{clip_id}.ogg` clips from Vocab Dash, decodes Ogg Opus → 44.1 kHz mono 16-bit PCM WAV via `libopus`, and plays them on the BUSY Bar speaker.
 - **Real-time `<1 s` SSE updates (`eventsource-stream`):** Subscribes to `/api/v1/busybar/events` so review progress updates immediately as you grade cards.
 - **Ambient countdown bars:** Matching 1 px left & right draining bars (`x=0` and `x=71`) transitioning smoothly from green → yellow → red with sub-pixel top-LED dimming. Hold the wheel (`OK`) to peek at the live `MM:SS` countdown and release to return; flip to **Apps** and hold `Start/Stop` to launch, or press `Back` / switch away to yield.
-- **Escalating due-review alarm:** Flashes amber and escalates across 3 stages (crisp bell → resonant triple-chirp → 5 rotated high-RMS warble motifs with varied timing) until you grade a card or hold to snooze 5 min (max 3 times). Switches to a language-colored `done/target` progress bar, flashes red `FINISH x/n` if stalled 2–7 min (then gives up gracefully), and celebrates in emerald green on `target/target`.
+- **Escalating due-review alarm:** Flashes amber and escalates across 3 stages (a bell now and then → chirps after 30 s → after 90 s, harsh noises with hardly a pause), strung together at random so it never sounds the same twice, while the light flashes faster and faster, until you grade a card or hold to snooze 5 min (max 3 times). Switches to a language-colored `done/target` progress bar, its light flashing faster the longer since the last card, flashes red `FINISH x/n` if stalled 2–7 min (then gives up gracefully), and celebrates in emerald green on `target/target`.
 - **Home Assistant presence webhook (optional):** Run with `--presence-port 8765` (and optional `--presence-secret`) so Home Assistant can push `{"state": "home" | "not_home"}` to `POST /presence` without giving the companion any Home Assistant credentials.
 - **Blank rear OLED:** Keeps the 160×80 rear OLED dark (`#000000FF`).
 
@@ -41,7 +41,7 @@ cargo run --release -- --transport lan --busybar-url http://10.0.0.201 --busybar
 | `--busybar-url` | `BUSYBAR_URL` | per transport | Override BUSY Bar HTTP base URL |
 | `--busybar-token` | `BUSYBAR_TOKEN` | none | `X-API-Token` (LAN) or Bearer token (Cloud) |
 | `--poll-secs` | `BUSYBAR_POLL_SECS` | `30` | Fallback state poll interval |
-| `--audio-rate` | `BUSYBAR_AUDIO_RATE` | `44100` | Speaker WAV sample rate (`16000`, `22050`, `44100`) |
+| `--audio-rate` | `BUSYBAR_AUDIO_RATE` | `44100` | Sample rate of spoken words (`16000`, `22050`, `44100`) |
 | `--no-countdown` | `BUSYBAR_NO_COUNTDOWN` | `false` | Hide edge countdown bars |
 | `--no-nudge-sound` | `BUSYBAR_NO_NUDGE_SOUND` | `false` | Mute due-nudge escalating alarm |
 | `--blank-outside-active-hours` | `BUSYBAR_BLANK_OUTSIDE_ACTIVE_HOURS` | `false` | Blank display outside active hours |

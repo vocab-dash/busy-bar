@@ -15,6 +15,12 @@
       "type": "boolean",
       "default": true
     },
+    "stay_on": {
+      "label": "Keep the companion off",
+      "description": "While this app is open, the Vocab Dash companion on the computer leaves the bar alone. Open the app again after changing it.",
+      "type": "boolean",
+      "default": false
+    },
     "server": {
       "label": "Server",
       "description": "Change only if you run your own Vocab Dash.",

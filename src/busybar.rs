@@ -219,16 +219,28 @@ impl BusybarClient {
             .await
     }
 
+    pub async fn stop_audio(&self) {
+        if let Ok(headers) = self.auth_headers() {
+            let request = self.http.delete(self.url("/audio/play")).headers(headers);
+            let _ = request.send().await;
+        }
+    }
+
+    /// Plays an asset once what is playing is over, rather than cutting it off.
+    pub async fn play_after(&self, asset_name: &str) -> Result<()> {
+        self.start_audio(json!({ "application_name": APP_NAME, "path": asset_name }))
+            .await
+    }
+
     async fn post_audio(&self, body: Value) -> Result<()> {
-        let url = self.url("/audio/play");
         // Stop any currently playing sound and pause briefly so the audio task is ready.
-        let _ = self
-            .http
-            .delete(&url)
-            .headers(self.auth_headers()?)
-            .send()
-            .await;
+        self.stop_audio().await;
         tokio::time::sleep(Duration::from_millis(30)).await;
+        self.start_audio(body).await
+    }
+
+    async fn start_audio(&self, body: Value) -> Result<()> {
+        let url = self.url("/audio/play");
         let resp = self
             .http
             .post(&url)
@@ -251,6 +263,20 @@ impl BusybarClient {
     pub async fn is_showing(&self, app: &str) -> bool {
         // With nothing drawn the bar answers every name alike, so one nobody has tells that apart.
         self.may_be_showing(app).await && !self.may_be_showing("vocab-dash-nobody").await
+    }
+
+    /// Whether the app on the bar is set to stay on the screen while this runs.
+    pub async fn app_stays_on(&self) -> bool {
+        let Ok(headers) = self.auth_headers() else {
+            return false;
+        };
+        let url = format!("{}?app_id={BAR_APP}", self.url("/apps/settings"));
+        let Ok(resp) = self.http.get(url).headers(headers).send().await else {
+            return false;
+        };
+        resp.json::<Value>()
+            .await
+            .is_ok_and(|settings| settings["values"]["stay_on"] == true)
     }
 
     /// Asking to remove an element that no app has changes nothing, and the bar complains of the

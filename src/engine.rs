@@ -1,16 +1,14 @@
 //! Display state machine coordinating ambient vocab cards, countdown wick/beat, due-nudge
 //! alarm, live review progress, celebration, and spoken pronunciation audio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 
-use crate::audio::{
-    ogg_opus_to_wav, synth_done_wav, synth_nudge_stage1_wav, synth_nudge_stage2_wav,
-    synth_nudge_stage3_variant_wav,
-};
+use crate::alarm::{self, Mood, Sound, phrase};
+use crate::audio::ogg_opus_to_wav;
 use crate::busybar::{APP_NAME, BAR_APP, BusybarClient, InputEvent, frame, rect, scrolling_text};
 use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
 use crate::render::{FrontView, LedRenderer, WickPixels, has_square_letters, xpm};
@@ -20,6 +18,14 @@ const STALL_AFTER: Duration = Duration::from_secs(120);
 /// Stop screaming if the user still hasn't graded a card 5 min after `STALL_AFTER` (7 min total).
 const STALL_GIVE_UP_AFTER: Duration = Duration::from_secs(420);
 const SNOOZE_MINS: u16 = 5;
+/// How long the reminder asks before it is upset.
+const PATIENCE: Duration = Duration::from_secs(90);
+/// How long the light stays on, and then off, as a reminder starts and right after a review. Left on
+/// for longer than a second it blinks by itself.
+const FLASH_SLOWEST: Duration = Duration::from_millis(750);
+const FLASH_REVIEWED: Duration = Duration::from_millis(1000);
+/// And when no time is left: faster than three flashes a second can cause seizures.
+const FLASH_FASTEST: Duration = Duration::from_millis(170);
 const NOTICE_FOR: Duration = Duration::from_millis(1500);
 const MAX_SNOOZES: u8 = 3;
 /// Physical mode switch position for the Apps switcher (`0=BUSY, 1=CUSTOM, 2=OFF, 3=APPS, 4=SETTINGS`).
@@ -39,14 +45,6 @@ const RGB_GOLD: [u8; 3] = [252, 211, 77];
 const RGB_RED: [u8; 3] = [255, 24, 0];
 const RGB_DARK_RED: [u8; 3] = [69, 10, 10];
 const RGB_EMERALD: [u8; 3] = [16, 185, 129];
-
-#[derive(Debug, Clone, Copy)]
-enum ChimeKind {
-    Stage1,
-    Stage2,
-    Stage3(usize),
-    Done,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -74,9 +72,9 @@ pub struct Engine {
     switch_pos: Option<u32>,
     in_other_app: bool,
     flash_bright: bool,
+    notes: VecDeque<(Sound, Duration)>,
     alarm_started: Option<Instant>,
-    chime_count: u32,
-    last_nudge_chime: Option<Instant>,
+    next_chime: Option<Instant>,
     last_review_progress: Option<(u32, Instant)>,
     stalled_gave_up: bool,
     snooze_count: u8,
@@ -90,6 +88,12 @@ pub struct Engine {
     /// When the display was last given up, and whether that was only the bar being unplugged.
     yielded_at: Instant,
     unplugged: bool,
+}
+
+/// With `left` (1 to 0) of the time left: from `slowest`, faster and faster.
+fn flash_duration(left: f64, slowest: Duration) -> Duration {
+    let ratio = slowest.as_secs_f64() / FLASH_FASTEST.as_secs_f64();
+    FLASH_FASTEST.mul_f64(ratio.powf(left.clamp(0.0, 1.0)))
 }
 
 impl Engine {
@@ -113,9 +117,9 @@ impl Engine {
             switch_pos: None,
             in_other_app: false,
             flash_bright: true,
+            notes: VecDeque::new(),
             alarm_started: None,
-            chime_count: 0,
-            last_nudge_chime: None,
+            next_chime: None,
             last_review_progress: None,
             stalled_gave_up: false,
             snooze_count: 0,
@@ -181,20 +185,20 @@ impl Engine {
         self.show_countdown_text = false;
         self.notice = None;
         self.alarm_started = None;
-        self.chime_count = 0;
-        self.last_nudge_chime = None;
+        self.next_chime = None;
+        self.notes.clear();
     }
 
     async fn take_display(&mut self) -> Result<()> {
         self.yielded = false;
         if self.is_nudging_alarm_active() {
             self.alarm_started = Some(Instant::now());
-            self.chime_count = 0;
-            self.last_nudge_chime = None;
+            self.next_chime = None;
+            self.notes.clear();
         }
         self.last_rotate = Instant::now();
         self.redraw().await?;
-        self.maybe_chime().await;
+        self.maybe_chime();
         Ok(())
     }
 
@@ -202,6 +206,12 @@ impl Engine {
     /// Home Assistant, and the app goes quiet while something draws over it. It carries on by
     /// itself once the bar is unplugged.
     pub async fn tick_handover(&mut self) -> Result<()> {
+        // Set to stay on, the app draws over this once it's opened, and has the bar until it's closed.
+        if !self.yielded && self.bar.is_showing(BAR_APP).await {
+            tracing::info!("the app on the bar drew over this; leaving the bar to it");
+            self.yield_display();
+            return Ok(());
+        }
         if !self.yielded
             || self.unplugged
             || self.yielded_at.elapsed() < Duration::from_secs(3)
@@ -209,6 +219,11 @@ impl Engine {
             || self.state.is_none()
             || !self.bar.is_showing(BAR_APP).await
         {
+            return Ok(());
+        }
+        if self.bar.app_stays_on().await {
+            // Asked again in a while, in case that is turned off.
+            self.yielded_at = Instant::now();
             return Ok(());
         }
         tracing::info!("the app on the bar is open; taking its place");
@@ -228,19 +243,19 @@ impl Engine {
         tracing::info!(home, "Home Assistant presence updated");
         if self.away {
             self.alarm_started = None;
-            self.chime_count = 0;
-            self.last_nudge_chime = None;
+            self.next_chime = None;
+            self.notes.clear();
             if !self.yielded {
                 self.redraw().await?;
             }
         } else if !self.yielded {
             if self.is_nudging_alarm_active() {
                 self.alarm_started = Some(Instant::now());
-                self.chime_count = 0;
-                self.last_nudge_chime = None;
+                self.next_chime = None;
+                self.notes.clear();
             }
             self.redraw().await?;
-            self.maybe_chime().await;
+            self.maybe_chime();
         }
         Ok(())
     }
@@ -349,8 +364,6 @@ impl Engine {
 
         if next.mode != BusybarMode::Nudging {
             self.alarm_started = None;
-            self.chime_count = 0;
-            self.last_nudge_chime = None;
             self.last_review_progress = None;
             self.stalled_gave_up = false;
             self.flash_bright = true;
@@ -359,7 +372,6 @@ impl Engine {
             self.stalled_gave_up = false;
             if entering_alarm {
                 self.alarm_started = Some(Instant::now());
-                self.chime_count = 0;
                 self.flash_bright = true;
                 self.show_countdown_text = false;
             }
@@ -371,8 +383,6 @@ impl Engine {
                 self.last_review_progress = Some((next.nudge.done, Instant::now()));
                 self.stalled_gave_up = false;
                 self.alarm_started = None;
-                self.chime_count = 0;
-                self.last_nudge_chime = None;
                 self.flash_bright = true;
             }
         }
@@ -394,9 +404,15 @@ impl Engine {
 
         let next_mode = next.mode;
         let next_enabled = next.config.enabled;
+        let was_ringing = self.next_chime.is_some() && !self.yielded;
         self.state = Some(next);
         if self.yielded {
             return Ok(());
+        }
+        if was_ringing && !self.is_nudging_alarm_active() {
+            self.next_chime = None;
+            self.notes.clear();
+            self.bar.stop_audio().await;
         }
         let next_id = self.current_word().map(|w| w.vocab_id);
         let same_ambient_card = prev_mode == Some(BusybarMode::Ambient)
@@ -425,9 +441,9 @@ impl Engine {
         }
 
         if entering_done {
-            self.play_synth_chime(ChimeKind::Done).await;
+            self.play_alarm(alarm::DONE).await;
         } else if entering_alarm {
-            self.maybe_chime().await;
+            self.maybe_chime();
         }
         Ok(())
     }
@@ -461,8 +477,8 @@ impl Engine {
             tracing::info!("stalled review alarm timed out after 5m; returning to Ambient");
             self.stalled_gave_up = true;
             self.alarm_started = None;
-            self.chime_count = 0;
-            self.last_nudge_chime = None;
+            self.next_chime = None;
+            self.notes.clear();
             self.last_rotate = Instant::now();
             self.redraw().await?;
             return Ok(());
@@ -507,13 +523,13 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn tick_nudge_flash(&mut self) -> Result<()> {
-        if !self.is_nudging_alarm_active() {
+    pub async fn tick_flash(&mut self) -> Result<()> {
+        if self.flash_every().is_none() {
             return Ok(());
         }
         self.flash_bright = !self.flash_bright;
         self.redraw().await?;
-        self.maybe_chime().await;
+        self.maybe_chime();
         Ok(())
     }
 
@@ -560,7 +576,10 @@ impl Engine {
                 return Ok(());
             }
             InputEvent::ButtonLong if self.yielded => {
-                if self.switch_pos == Some(APPS_SWITCH_POS) && !self.in_other_app {
+                if self.switch_pos == Some(APPS_SWITCH_POS)
+                    && !self.in_other_app
+                    && !self.bar.is_showing(BAR_APP).await
+                {
                     tracing::info!("Start held on Apps switcher; launching Vocab Dash display");
                     return self.take_display().await;
                 }
@@ -669,11 +688,6 @@ impl Engine {
                 max = MAX_SNOOZES,
                 "max snoozes reached; refusing snooze"
             );
-            if self.opts.nudge_sound {
-                let v = (self.chime_count as usize) % 5;
-                self.chime_count = self.chime_count.saturating_add(1);
-                self.play_synth_chime(ChimeKind::Stage3(v)).await;
-            }
             return self.show_notice("NO SNOOZE".into()).await;
         }
         self.snooze_count += 1;
@@ -683,7 +697,8 @@ impl Engine {
             mins = SNOOZE_MINS,
             "snoozing nudge"
         );
-        // Shown before asking the server, so the hold is seen to have worked.
+        // Quiet and shown before asking the server, so the hold is seen to have worked.
+        self.bar.stop_audio().await;
         self.show_notice(format!("SNOOZE {}/{MAX_SNOOZES}", self.snooze_count))
             .await?;
         let next = self.server.snooze_nudge(SNOOZE_MINS).await?;
@@ -770,79 +785,78 @@ impl Engine {
         Ok(())
     }
 
-    async fn play_synth_chime(&mut self, kind: ChimeKind) {
-        let rate = self.opts.audio_rate;
-        let name = match kind {
-            ChimeKind::Stage1 => format!("chime-s1-{rate}.wav"),
-            ChimeKind::Stage2 => format!("chime-s2-{rate}.wav"),
-            ChimeKind::Stage3(v) => format!("chime-s3-{v}-{rate}.wav"),
-            ChimeKind::Done => format!("chime-done-{rate}.wav"),
-        };
-        let wav = if let Some(cached) = self.wav_cache.get(&name) {
-            cached.clone()
-        } else {
-            let synth = match kind {
-                ChimeKind::Stage1 => synth_nudge_stage1_wav(rate),
-                ChimeKind::Stage2 => synth_nudge_stage2_wav(rate),
-                ChimeKind::Stage3(v) => synth_nudge_stage3_variant_wav(rate, v),
-                ChimeKind::Done => synth_done_wav(rate),
-            };
-            let Ok(bytes) = synth else { return };
-            if self.wav_cache.len() >= 128 {
-                self.wav_cache.clear();
-            }
-            self.wav_cache.insert(name.clone(), bytes.clone());
-            bytes
-        };
-        if self.bar.upload_asset(&name, &wav).await.is_ok()
-            && self.bar.play_audio(&name).await.is_err()
+    async fn play_alarm(&mut self, sound: Sound) {
+        let name = sound.name;
+        let Ok(wav) = sound.wav() else { return };
+        if self.bar.upload_asset(name, &wav).await.is_ok()
+            && self.bar.play_after(name).await.is_err()
         {
-            self.bar.invalidate_asset(&name);
+            self.bar.invalidate_asset(name);
             tokio::time::sleep(Duration::from_millis(60)).await;
-            if self.bar.upload_asset(&name, &wav).await.is_ok() {
-                let _ = self.bar.play_audio(&name).await;
+            if self.bar.upload_asset(name, &wav).await.is_ok() {
+                let _ = self.bar.play_after(name).await;
             }
         }
     }
 
-    async fn maybe_chime(&mut self) {
-        if !self.opts.nudge_sound || !self.is_nudging_alarm_active() {
+    fn maybe_chime(&mut self) {
+        if self.next_chime.is_none() && self.opts.nudge_sound && self.is_nudging_alarm_active() {
+            self.next_chime = Some(Instant::now());
+        }
+    }
+
+    /// When the alarm's next noise is due.
+    pub fn next_chime(&self) -> Option<Instant> {
+        self.next_chime
+    }
+
+    /// Plays the alarm's next noise: a bell now and then, a few chirps more often after 30 s, and
+    /// once out of patience, or when a session is left half done, anything at all with hardly a
+    /// pause.
+    pub async fn chime(&mut self) {
+        if !self.is_nudging_alarm_active() {
+            self.next_chime = None;
+            self.notes.clear();
             return;
         }
         let now = Instant::now();
-        let started = *self.alarm_started.get_or_insert(now);
-        let elapsed = now.duration_since(started);
-        let stalled = self.is_stalled_mid_session();
-
-        // 3-stage escalation with varied Stage 3 motifs + unpredictable cadence:
-        //   Stage 1 (0–30 s):   crisp bell chime every ~10 s
-        //   Stage 2 (30–90 s):  loud bright triple-chirp every ~6 s
-        //   Stage 3 (90 s+ or stalled mid-session): 5 distinct 1.9–3.45 kHz motifs at 2.4–4.5 s
-        const S3_ORDER: [usize; 10] = [0, 3, 1, 4, 2, 1, 3, 0, 4, 2];
-        const S3_GAPS_MS: [u64; 7] = [2_400, 3_900, 2_800, 4_500, 3_150, 2_550, 4_150];
-
-        let count = self.chime_count as usize;
-        let (kind, interval) = if stalled || elapsed >= Duration::from_secs(90) {
-            (
-                ChimeKind::Stage3(S3_ORDER[count % S3_ORDER.len()]),
-                Duration::from_millis(S3_GAPS_MS[count % S3_GAPS_MS.len()]),
-            )
-        } else if elapsed >= Duration::from_secs(30) {
-            let jitter_ms = [0u64, 500, 950][count % 3];
-            (ChimeKind::Stage2, Duration::from_millis(5_500 + jitter_ms))
-        } else {
-            let jitter_ms = [0u64, 650, 1_100][count % 3];
-            (ChimeKind::Stage1, Duration::from_millis(9_400 + jitter_ms))
-        };
-        if self
-            .last_nudge_chime
-            .is_some_and(|t| now.duration_since(t) < interval)
-        {
-            return;
+        let elapsed = now - *self.alarm_started.get_or_insert(now);
+        if self.notes.is_empty() {
+            let mood = if self.is_stalled_mid_session() || elapsed >= PATIENCE {
+                Mood::Upset
+            } else if elapsed >= Duration::from_secs(30) {
+                Mood::Impatient
+            } else {
+                Mood::Asking
+            };
+            self.notes = phrase(mood, &mut rand::rng()).into();
         }
-        self.last_nudge_chime = Some(now);
-        self.chime_count = self.chime_count.saturating_add(1);
-        self.play_synth_chime(kind).await;
+        if let Some((sound, rest)) = self.notes.pop_front() {
+            self.next_chime = Some(now + sound.length() + rest);
+            self.play_alarm(sound).await;
+        }
+    }
+
+    /// How long until the light changes, less the less time is left: before the reminder is out of
+    /// patience, or in a session before it's taken for left half done. `None` when it doesn't flash.
+    pub fn flash_every(&self) -> Option<Duration> {
+        if self.is_stalled_mid_session() {
+            return Some(flash_duration(0.0, FLASH_SLOWEST));
+        }
+        let left = |spent: Duration, of: Duration| 1.0 - spent.as_secs_f64() / of.as_secs_f64();
+        if self.is_nudging_alarm_active() {
+            let spent = self.alarm_started.map_or(Duration::ZERO, |at| at.elapsed());
+            return Some(flash_duration(left(spent, PATIENCE), FLASH_SLOWEST));
+        }
+        let in_session = !self.yielded
+            && !self.away
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.mode == BusybarMode::Nudging);
+        let (_, reviewed) = self.last_review_progress.filter(|_| in_session)?;
+        (reviewed.elapsed() < STALL_AFTER)
+            .then(|| flash_duration(left(reviewed.elapsed(), STALL_AFTER), FLASH_REVIEWED))
     }
 
     fn outside_active_hours(&self, st: &BusybarState) -> bool {
@@ -919,7 +933,11 @@ impl Engine {
                             track,
                             accent,
                             format!("{}/{target}", st.nudge.done),
-                            st.config.language.accent_rgba(),
+                            if self.flash_bright {
+                                st.config.language.accent_rgba()
+                            } else {
+                                BLACK.to_string()
+                            },
                         )
                     };
                     let rgb = self
@@ -1138,6 +1156,15 @@ mod tests {
             shown("日", "", Meaning).as_deref(),
             Some("don't worry about it   --   ")
         );
+    }
+
+    #[test]
+    fn flashes_faster_the_less_time_is_left() {
+        let flashes: Vec<u128> = [1.0, 0.75, 0.5, 0.25, 0.0, -1.0]
+            .map(|left| flash_duration(left, FLASH_SLOWEST).as_millis())
+            .to_vec();
+        assert_eq!((flashes[0], flashes[4], flashes[5]), (750, 170, 170));
+        assert!(flashes[..5].is_sorted_by(|a, b| a > b));
     }
 
     #[test]

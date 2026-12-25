@@ -3,9 +3,9 @@
 import manifest from "./appmeta/manifest.json";
 import letters from "./letters.json";
 import {
-  caughtUpScreen, CELEBRATE_MS, chime, countdownScreen, doneScreen, finishScreen, FLASH_MS, hide,
-  MAX_SNOOZES, messageScreen, moodAfter, parseState, progressScreen, respell, reviewScreen, SNOOZE_MINS, snoozeScreen,
-  STALL_GIVE_UP_MS, STALL_MS, wordScreen, type Element, type Screen, type State, type View,
+  caughtUpScreen, CELEBRATE_MS, countdownScreen, doneScreen, finishScreen, FLASH_MS, FLASH_REVIEWED_MS, flashMs, hide,
+  MAX_SNOOZES, messageScreen, moodAfter, parseState, PATIENCE_MS, phrase, progressScreen, respell, reviewScreen, SNOOZE_MINS, snoozeScreen, soundMs,
+  STALL_GIVE_UP_MS, STALL_MS, wordScreen, type Element, type Note, type Screen, type State, type View,
 } from "./logic.ts";
 
 const APP = manifest.id;
@@ -47,8 +47,11 @@ let bright = true;
 let progressAt = 0;
 let celebrateUntil = 0;
 let snoozes = 0;
-let chimes = 0;
-let nextChime = 0;
+/** What the alarm plays next, and the timer that will. */
+let notes: Note[] = [];
+let singing: ReturnType<typeof setTimeout> | undefined;
+let flashing = false;
+let hushed: Promise<void> = Promise.resolve();
 
 let stopped = false;
 let drawing = false;
@@ -57,6 +60,8 @@ let redrawNeeded = false;
 let drawnAt = 0;
 /** The companion draws at 60, over this. Unplugged from it, what it left is drawn over in turn. */
 let priority = 50;
+/** Set to keep the screen from the companion too, which then leaves the bar to this. */
+let stayOn = false;
 /** Something else has the screen: the companion, most likely. This keeps quiet until it's gone. */
 let covered = false;
 let notice: { count: number; until: number } | null = null;
@@ -148,7 +153,7 @@ async function show(screen: Screen) {
 async function checkPower() {
   try {
     const plugged = JSON.parse(await body(await bar("GET", "status/power"))).usb_voltage > 1000;
-    const next = plugged ? 50 : 70;
+    const next = plugged && !stayOn ? 50 : 70;
     if (next === priority || stopped) return;
     // The bar takes a lower priority only from an app that isn't on the screen.
     if (next < priority && !covered) await bar("DELETE", "display/draw", { application_name: APP });
@@ -160,27 +165,49 @@ async function checkPower() {
   }
 }
 
-async function play(file: string) {
+async function play(name: string) {
   if (!sound || covered) return;
   try {
-    await bar("POST", "audio/play", { application_name: APP, path: `sounds/${file}` });
+    await hushed;
+    await bar("POST", "audio/play", { application_name: APP, path: `sounds/${name}.snd` });
   } catch (err) {
     report("sound", err);
   }
+}
+
+/** Plays the alarm, one noise after another, for as long as it goes on. */
+function sing() {
+  singing = undefined;
+  const now = Date.now();
+  const due = state && !stopped && alarm(state, now);
+  if (!due) return;
+  if (notes.length === 0) notes = phrase(moodAfter(now - due.since));
+  const note = notes.shift()!;
+  play(note.name);
+  singing = setTimeout(sing, soundMs(note.name) + note.rest);
+}
+
+/** Cuts the alarm off once it has been answered. */
+function hush() {
+  if (singing === undefined) return;
+  clearTimeout(singing);
+  singing = undefined;
+  notes = [];
+  // It complains when the sound is already over.
+  if (!covered) hushed = bar("DELETE", "audio/play").then(() => {}, () => {});
 }
 
 function apply(next: State) {
   const before = state;
   if (before && next.at < before.at) return;
   const now = Date.now();
+  if (next.mode !== "nudging" || (before && before.done !== next.done)) hush();
   if (next.mode === "nudging" && (!before || before.mode !== "nudging" || before.done !== next.done)) {
     progressAt = now;
-    chimes = 0;
-    nextChime = 0;
   }
   if (next.mode === "celebrating" && before && before.mode !== "celebrating") {
     celebrateUntil = now + CELEBRATE_MS;
-    play("done.snd");
+    play("done");
   }
   // Used up snoozes come back with the next reminder, not only once a session is done.
   if (next.mode === "celebrating" || next.due === 0 || (next.mode === "ambient" && !next.snoozed)) snoozes = 0;
@@ -252,7 +279,7 @@ function screen(s: State, now: number): Screen {
   const ringing = alarm(s, now);
   if (notice && now < notice.until) return snoozeScreen(notice.count);
   if (ringing) return ringing.stalled ? finishScreen(s, bright) : reviewScreen(s, bright);
-  if (s.mode === "nudging" && now - progressAt < STALL_GIVE_UP_MS) return progressScreen(s);
+  if (s.mode === "nudging" && now - progressAt < STALL_GIVE_UP_MS) return progressScreen(s, bright);
   if (now < celebrateUntil) return doneScreen(s);
   if (peeking) {
     const countdown = countdownScreen(s, now);
@@ -270,6 +297,31 @@ function redraw() {
   else if (state) show(screen(state, Date.now()));
 }
 
+/** How long until the light changes, less the less time is left; `null` when it doesn't flash. */
+function flashNext(s: State, now: number): number | null {
+  if (!s.enabled || s.mode !== "nudging") return null;
+  const due = alarm(s, now);
+  if (due) return flashMs(due.stalled ? 0 : 1 - (now - due.since) / PATIENCE_MS, FLASH_MS);
+  const idle = now - progressAt;
+  return idle < STALL_MS ? flashMs(1 - idle / STALL_MS, FLASH_REVIEWED_MS) : null;
+}
+
+/** Flashes the light, and in an alarm the screen, and sounds the alarm, for as long as it goes on. */
+function flash() {
+  const now = Date.now();
+  const s = state;
+  const next = s && !problem && !stopped ? flashNext(s, now) : null;
+  flashing = next !== null;
+  if (!s || next === null) {
+    bright = true;
+    return;
+  }
+  setTimeout(flash, next);
+  if (!drawing) bright = !bright;
+  if (singing === undefined && alarm(s, now)) sing();
+  redraw();
+}
+
 function tick() {
   if (stopped) return;
   const now = Date.now();
@@ -282,14 +334,9 @@ function tick() {
   poll();
 
   if (s && s.enabled && !problem) {
-    const ringing = alarm(s, now);
-    if (ringing) {
-      if (!drawing) bright = !bright;
-      if (now >= nextChime) {
-        const next = chime(moodAfter(now - ringing.since), chimes++);
-        nextChime = now + next.gap;
-        play(next.file);
-      }
+    if (!flashing) flash();
+    if (alarm(s, now)) {
+      // flash() has it.
     } else if (!peeking && now - wordSince >= s.rotateSecs * 1000) {
       step(1);
       return;
@@ -325,10 +372,10 @@ function snooze() {
   notice = { count: snoozes + 1, until: now + NOTICE_MS };
   setTimeout(redraw, NOTICE_MS + 20);
   if (snoozes >= MAX_SNOOZES) {
-    redraw();
-    return play("upset0.snd");
+    return redraw();
   }
   snoozes++;
+  hush();
   // It stops at once; the server, a second or two away, is told meanwhile. Whatever it said before
   // now is out of date.
   const at = now + state.offset;
@@ -378,6 +425,7 @@ function input(event: BusyInputEvent) {
 
 /** Leaves the screen at once; the app itself ends when its last request does. */
 function quit() {
+  hush();
   bar("DELETE", "display/draw", { application_name: APP }).catch((err) => report("clear", err));
 }
 
@@ -387,6 +435,8 @@ async function start() {
     token = String(values.token || "").trim();
     server = String(values.server || "https://vocabdash.com").trim().replace(/\/+$/, "");
     sound = values.sound !== false;
+    stayOn = values.stay_on === true;
+    if (stayOn) priority = 70;
   } catch (err) {
     report("settings", err);
   }

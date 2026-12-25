@@ -5,7 +5,9 @@ looks and works like the [companion](../README.md): the words due for review, dr
 to the next session, then a flashing reminder that gets louder until you review.
 
 Both can be set up on one bar. While the bar is plugged into the computer the companion runs on,
-the companion has the screen and this app keeps quiet under it; unplugged, the app has it.
+the companion has the screen and this app keeps quiet under it; unplugged, the app has it. To have
+the companion leave the bar alone while the app is open, turn on **Keep the companion off** in the
+app's settings and open it again.
 
 ## Install
 
@@ -24,7 +26,8 @@ npm run app:install    # over USB; or upload the .tgz in the bar's web page, App
 3. On the bar, switch to Apps, choose Vocab Dash and press Start.
 
 How often it reminds you, the size of a session, the hours and which words it shows are in Vocab
-Dash's settings. The app's own settings are the token, sounds on or off, and the server.
+Dash's settings. The app's own settings are the token, sounds on or off, keeping the companion off, and
+the server.
 
 ## Controls
 

@@ -11,6 +11,7 @@ name = "vocab-dash-busybar"
 path = "src/main.rs"
 
 [dependencies]
+rand = "0.10"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }

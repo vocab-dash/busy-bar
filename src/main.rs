@@ -101,13 +101,12 @@ async fn main() -> Result<()> {
 
     let mut poll = tokio::time::interval(Duration::from_secs(cli.poll_secs.max(5)));
     let mut sec = tokio::time::interval(Duration::from_secs(1));
-    let mut flash = tokio::time::interval(Duration::from_millis(750));
+    let flash = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(flash);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sec.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    flash.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     poll.tick().await;
     sec.tick().await;
-    flash.tick().await;
 
     // The first click moves at once; a spin moves on every WHEEL_STEP by the clicks since, rather
     // than waiting for the wheel to rest.
@@ -138,6 +137,7 @@ async fn main() -> Result<()> {
     tokio::pin!(stop);
 
     loop {
+        let chime_at = engine.next_chime().unwrap_or_else(std::time::Instant::now);
         tokio::select! {
             _ = &mut stop => {
                 tracing::info!("shutting down; clearing BUSY Bar display");
@@ -235,8 +235,14 @@ async fn main() -> Result<()> {
                     tracing::warn!("handover failed: {e:#}");
                 }
             }
-            _ = flash.tick(), if engine.is_nudging_alarm_active() => {
-                if let Err(e) = engine.tick_nudge_flash().await {
+            () = tokio::time::sleep_until(chime_at.into()), if engine.next_chime().is_some() => {
+                engine.chime().await;
+            }
+            () = &mut flash, if engine.flash_every().is_some() => {
+                if let Some(next) = engine.flash_every() {
+                    flash.as_mut().reset(tokio::time::Instant::now() + next);
+                }
+                if let Err(e) = engine.tick_flash().await {
                     tracing::warn!("flash tick failed: {e:#}");
                 }
             }

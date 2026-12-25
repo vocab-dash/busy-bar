@@ -1,6 +1,7 @@
 // The companion's screens (../../src/engine.rs and render.rs), with no device calls, so they run
 // under `npm test`. Letters and banners are pictures its renderer drew: see ../../src/atlas.rs.
 
+import lengths from "./sounds.json" with { type: "json" };
 export type Mode = "ambient" | "nudging" | "celebrating";
 export type View = "word" | "reading" | "meaning";
 
@@ -56,6 +57,8 @@ export const STALL_MS = 120_000;
 export const STALL_GIVE_UP_MS = 420_000;
 export const CELEBRATE_MS = 6_000;
 export const FLASH_MS = 750;
+/** How slowly the light flashes right after a review. Left on longer, it blinks once a second itself. */
+export const FLASH_REVIEWED_MS = 1_000;
 
 const WHITE: Rgb = [255, 247, 237];
 const CYAN: Rgb = [103, 232, 249];
@@ -129,22 +132,46 @@ export function countdownColor(fraction: number): Rgb {
 export type Mood = 0 | 1 | 2;
 
 export function moodAfter(ms: number): Mood {
-  return ms >= 90_000 ? 2 : ms >= 30_000 ? 1 : 0;
+  return ms >= PATIENCE_MS ? 2 : ms >= 30_000 ? 1 : 0;
 }
 
-const UPSET_SOUNDS = [0, 3, 1, 4, 2, 1, 3, 0, 4, 2];
-const UPSET_GAPS = [2_400, 3_900, 2_800, 4_500, 3_150, 2_550, 4_150];
+/** A noise of the alarm and the silence after it, in milliseconds. */
+export interface Note { name: string; rest: number }
 
-/** The sound for a mood and how long to wait before the next one; it varies so it stays noticeable. */
-export function chime(mood: Mood, count: number): { file: string; gap: number } {
-  if (mood === 2) {
-    return {
-      file: `upset${UPSET_SOUNDS[count % UPSET_SOUNDS.length]}.snd`,
-      gap: UPSET_GAPS[count % UPSET_GAPS.length],
-    };
+/** How long a sound takes. The bar ends one on a boundary of its buffer. */
+export const soundMs = (name: string): number => lengths[name as keyof typeof lengths] + 50;
+
+/** The next few noises of the alarm: which, how many, how far apart and how long until the next few
+ * are all random. The companion's alarm.rs does the same. */
+export function phrase(mood: Mood, random: () => number = Math.random): Note[] {
+  const between = (a: number, b: number) => a + (b - a) * random();
+  const kinds = mood === 0 ? ["bell"] : mood === 1 ? ["chirp"]
+    // Upset: now and then a volley of beeps, or else anything.
+    : random() < 0.35 ? ["beep", "blip"] : ["beep", "blip", "whoop", "buzz", "clash"];
+  const names = Object.keys(lengths).filter((name) => kinds.some((kind) => name.indexOf(kind) === 0));
+  const count = Math.floor(mood === 0 ? between(2, 4) : mood === 1 ? between(2, 6) : between(1, 10));
+  const notes: Note[] = [];
+  let last = "";
+  for (let i = 0; i < count; i++) {
+    const others = names.filter((name) => name !== last);
+    last = others[Math.floor(random() * others.length)];
+    notes.push({ name: last, rest: mood === 2 ? between(0, 130) : between(20, 90) });
   }
-  if (mood === 1) return { file: "impatient.snd", gap: 5_500 + [0, 500, 950][count % 3] };
-  return { file: "ask.snd", gap: 9_400 + [0, 650, 1_100][count % 3] };
+  // Upset, it mostly goes on at once, and now and then seems to be over.
+  notes[count - 1].rest = mood === 0 ? between(7_000, 12_500) : mood === 1 ? between(3_500, 7_500)
+    : random() < 0.8 ? between(60, 600) : between(1_200, 3_500);
+  return notes;
+}
+
+/** How long the reminder asks before it is upset. */
+export const PATIENCE_MS = 90_000;
+/** Half of the shortest flash: faster than three a second can cause seizures. */
+const FASTEST_MS = 170;
+
+/** How long the light stays on, and then off, with `left` (1 to 0) of the time left: from `slowest`
+ * it gets faster and faster. */
+export function flashMs(left: number, slowest: number): number {
+  return Math.round(FASTEST_MS * Math.pow(slowest / FASTEST_MS, Math.min(1, Math.max(0, left))));
 }
 
 function box(id: string, x: number, y: number, width: number, height: number, color: string, z: number): Element {
@@ -443,7 +470,7 @@ export function finishScreen(state: State, bright: boolean): Screen {
   };
 }
 
-export function progressScreen(state: State): Screen {
+export function progressScreen(state: State, bright = true): Screen {
   const [r, g, b] = state.accent;
   const track: Rgb = [Math.floor(r / 4), Math.floor(g / 4), Math.floor(b / 4)];
   return {
@@ -451,7 +478,7 @@ export function progressScreen(state: State): Screen {
       ...banner(state, `at${state.done}`, `${state.done}/${state.target}`, BLACK, hex(WHITE)),
       ...progressBar(state, hex(track), hex(state.accent)),
     ],
-    led: hex(state.accent),
+    led: bright ? hex(state.accent) : BLACK,
   };
 }
 

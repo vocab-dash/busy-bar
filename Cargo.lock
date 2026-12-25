@@ -2123,6 +2123,7 @@ dependencies = [
  "hound",
  "ogg",
  "opus",
+ "rand 0.10.3",
  "reqwest",
  "serde",
  "serde_json",
