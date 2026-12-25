@@ -132,7 +132,38 @@ pub struct BusybarNudgeState {
 pub struct BusybarState {
     pub mode: BusybarMode,
     pub nudge: BusybarNudgeState,
+    /// Only in `/state`: an event leaves them out.
+    #[serde(default)]
     pub words: Vec<BusybarWord>,
     pub config: BusybarConfig,
     pub server_time: DateTime<Utc>,
+}
+
+impl BusybarState {
+    /// The state an event carries, without its words. `None` from a server before 0.11.5, whose
+    /// events say only that something changed.
+    pub fn from_event(data: &str) -> Option<Self> {
+        serde_json::from_str(data).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_carry_the_state_from_0_11_5() {
+        let new = r#"{"kind":"review","at":"2026-12-25T03:30:00.123456789Z","mode":"nudging",
+            "nudge":{"target":5,"done":2,"started_at":"2026-12-25T03:29:00Z","next_nudge_at":null,
+                "snoozed_until":null,"completed_at":null,"due_count":24,"streak_days":3,"reviews_today":7},
+            "config":{"enabled":true,"language":"ja","word_pool":"due","rotate_secs":30,
+                "button_action":"play_audio","nudge_enabled":true,"nudge_every_mins":30,
+                "nudge_session_size":5,"nudge_from_hour":11,"nudge_until_hour":24},
+            "server_time":"2026-12-25T03:30:00.123456789Z"}"#;
+        let state = BusybarState::from_event(new).expect("a state");
+        assert_eq!((state.nudge.done, state.nudge.target), (2, 5));
+        assert!(state.words.is_empty());
+        let old = r#"{"kind":"review","at":"2026-12-25T03:30:00Z"}"#;
+        assert_eq!(BusybarState::from_event(old), None);
+    }
 }

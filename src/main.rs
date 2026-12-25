@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
     let server = VocabDashClient::new(&cli.server, &cli.token)?;
     let bar = BusybarClient::new(&bar_url, cli.transport, cli.busybar_token)?;
 
-    let (sse_tx, mut sse_rx) = mpsc::channel::<()>(32);
+    let (sse_tx, mut sse_rx) = mpsc::channel(32);
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(64);
     let (presence_tx, mut presence_rx) = mpsc::channel::<bool>(16);
     server.spawn_sse(sse_tx);
@@ -130,8 +130,8 @@ async fn main() -> Result<()> {
                 engine.clear_display().await;
                 break;
             }
-            Some(()) = sse_rx.recv() => {
-                if let Err(e) = engine.sync_state().await {
+            Some(state) = sse_rx.recv() => {
+                if let Err(e) = engine.handle_event(state).await {
                     tracing::warn!("SSE sync failed: {e:#}");
                 }
             }

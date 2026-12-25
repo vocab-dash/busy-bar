@@ -100,7 +100,7 @@ impl VocabDashClient {
         resp.json().await.with_context(|| format!("decoding {url}"))
     }
 
-    pub fn spawn_sse(&self, tx: mpsc::Sender<()>) {
+    pub fn spawn_sse(&self, tx: mpsc::Sender<Option<BusybarState>>) {
         let client = self.clone();
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(2);
@@ -118,7 +118,7 @@ impl VocabDashClient {
         });
     }
 
-    async fn listen_sse(&self, tx: &mpsc::Sender<()>) -> Result<()> {
+    async fn listen_sse(&self, tx: &mpsc::Sender<Option<BusybarState>>) -> Result<()> {
         let url = format!("{}/api/v1/busybar/events", self.base_url);
         let resp = self
             .sse_http
@@ -137,7 +137,8 @@ impl VocabDashClient {
         tracing::info!("connected to Vocab Dash SSE at {url}");
         let mut stream = resp.bytes_stream().eventsource();
         while let Some(ev) = stream.next().await {
-            if ev.is_ok() && tx.send(()).await.is_err() {
+            let Ok(ev) = ev else { continue };
+            if tx.send(BusybarState::from_event(&ev.data)).await.is_err() {
                 return Ok(());
             }
         }

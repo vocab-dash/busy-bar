@@ -257,6 +257,18 @@ impl Engine {
         self.apply_state(next).await
     }
 
+    /// Shows what an event carries at once, then fetches the whole state for its words.
+    pub async fn handle_event(&mut self, event: Option<BusybarState>) -> Result<()> {
+        if let (Some(mut next), Some(now)) = (event, &self.state)
+            && next.server_time >= now.server_time
+        {
+            next.words.clone_from(&now.words);
+            tracing::debug!(done = next.nudge.done, "event carried the state");
+            self.apply_state(next).await?;
+        }
+        self.sync_state().await
+    }
+
     async fn apply_state(&mut self, next: BusybarState) -> Result<()> {
         let prev_mode = self.state.as_ref().map(|s| s.mode);
         let prev_enabled = self.state.as_ref().map(|s| s.config.enabled);
