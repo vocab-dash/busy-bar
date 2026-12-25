@@ -43,7 +43,6 @@ Dash's settings. The app's own settings are the token, sounds on or off, and the
 | --- | --- | --- |
 | Progress as you review | At once | At once; within 5 to 12 seconds if the server's event stream drops |
 | Spoken words | Yes | No: the bar plays only raw sound, not the server's Ogg Opus |
-| Japanese words over 5 letters | Shrunk to fit | In the bar's crisp pixel font, scrolling from 7 |
 | Korean and Chinese | In Noto | In the bar's pixel font |
 | Hebrew, Hindi, Telugu, Klingon script | Yes | The meaning only: the bar's font has no letters for them |
 | Quiet when you're away (Home Assistant) | Yes | No: an app can't be called from outside |

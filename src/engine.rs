@@ -13,7 +13,7 @@ use crate::audio::{
 };
 use crate::busybar::{BusybarClient, InputEvent, image, rect, scrolling_text};
 use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
-use crate::render::{FrontView, LedRenderer, WickPixels};
+use crate::render::{FrontView, LedRenderer, WickPixels, has_square_letters};
 use crate::server::VocabDashClient;
 
 const STALL_AFTER: Duration = Duration::from_secs(120);
@@ -242,14 +242,11 @@ impl Engine {
         st.words.get(self.word_idx % st.words.len().max(1))
     }
 
-    fn is_showing_scrolling_meaning(&self) -> bool {
-        if self.show_countdown_text || self.view != FrontView::Meaning {
-            return false;
-        }
-        self.current_word().is_some_and(|w| {
-            let clean = sanitize_scroll_ascii(&w.meaning);
-            clean.is_ascii() && clean.len() > 10
-        })
+    fn is_showing_bar_text(&self) -> bool {
+        !self.show_countdown_text
+            && self
+                .current_word()
+                .is_some_and(|w| bar_text(w, self.view).is_some())
     }
 
     pub async fn sync_state(&mut self) -> Result<()> {
@@ -354,7 +351,7 @@ impl Engine {
                 let wick_state = rem.map(|r| compute_wick(r, countdown_span_secs(&st)));
                 if wick_state != self.last_wick_state {
                     self.last_wick_state = wick_state;
-                    if self.is_showing_scrolling_meaning() {
+                    if self.is_showing_bar_text() {
                         let slot = self.render_chrome_png_slot(wick_state).await?;
                         self.bar.draw(vec![image("front", slot)], None).await?;
                     } else {
@@ -435,7 +432,7 @@ impl Engine {
         let wick_state = rem.map(|r| compute_wick(r, span_secs));
         if wick_state != self.last_wick_state {
             self.last_wick_state = wick_state;
-            if self.is_showing_scrolling_meaning() {
+            if self.is_showing_bar_text() {
                 // Update only the `"front"` chrome PNG so `"overlay_text"` keeps scrolling smoothly
                 // without resetting back to pixel 0 on every wick tick.
                 let slot = self.render_chrome_png_slot(wick_state).await?;
@@ -989,21 +986,16 @@ impl Engine {
                             Some(BLACK.to_string()),
                         )
                     } else if let Some(word) = self.current_word().cloned() {
-                        let clean_meaning = sanitize_scroll_ascii(&word.meaning);
-                        if self.view == FrontView::Meaning
-                            && clean_meaning.is_ascii()
-                            && clean_meaning.len() > 10
-                        {
-                            let accent = word.language.accent_rgba();
+                        if let Some(text) = bar_text(&word, self.view) {
+                            let color = rgba_hex(self.view.color_rgb(word.language));
                             let slot = self.render_chrome_png_slot(wick_px).await?;
-                            let marquee = format!("{clean_meaning}   --   ");
                             let overlay = scrolling_text(
                                 "overlay_text",
                                 3,
                                 8,
                                 if rem.is_some() { 66 } else { 68 },
-                                &marquee,
-                                &accent,
+                                &text,
+                                &color,
                             );
                             (slot, overlay, Some(BLACK.to_string()))
                         } else {
@@ -1115,6 +1107,28 @@ fn compute_wick(remaining_secs: i64, span_secs: f32) -> WickPixels {
     }
 }
 
+/// What the bar shows in its own font, scrolling if it's wider than the screen, rather than drawn
+/// here: a long meaning, and a word over five letters, which would have to be drawn too small to
+/// read. The font's square letters are 11 pixels wide, so six stay still.
+fn bar_text(word: &BusybarWord, view: FrontView) -> Option<String> {
+    let text = match view {
+        FrontView::Meaning => {
+            let meaning = sanitize_scroll_ascii(&word.meaning);
+            return (meaning.is_ascii() && meaning.len() > 10)
+                .then(|| format!("{meaning}   --   "));
+        }
+        FrontView::Reading if !word.reading.is_empty() => word.reading.trim(),
+        _ => word.spelling.trim(),
+    };
+    let letters = text.chars().count();
+    match letters {
+        _ if !has_square_letters(text) => None,
+        0..=5 => None,
+        6 => Some(text.to_string()),
+        _ => Some(format!("{text}   ")),
+    }
+}
+
 fn sanitize_scroll_ascii(s: &str) -> String {
     s.trim()
         .replace(['\u{2018}', '\u{2019}'], "'")
@@ -1126,6 +1140,39 @@ fn sanitize_scroll_ascii(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_words_use_the_bars_font() {
+        let shown = |spelling: &str, reading: &str, view| {
+            let word = BusybarWord {
+                vocab_id: 1,
+                language: crate::model::Language::Japanese,
+                spelling: spelling.into(),
+                reading: reading.into(),
+                meaning: "don\u{2019}t worry about it".into(),
+                clip_id: None,
+            };
+            bar_text(&word, view)
+        };
+        use FrontView::{Meaning, Reading, Word};
+        assert_eq!(shown("恥ずかしい", "はずかしい", Word), None);
+        assert_eq!(
+            shown("飛行機雲六字", "", Word).as_deref(),
+            Some("飛行機雲六字")
+        );
+        assert_eq!(
+            shown("気になさらないで", "", Reading).as_deref(),
+            Some("気になさらないで   ")
+        );
+        // The reading is judged by its own length.
+        assert!(shown("図書館", "としょかん", Reading).is_none());
+        assert!(shown("飛行機雲", "ひこうきぐも", Reading).is_some());
+        assert_eq!(shown("bibliothèque", "", Word), None);
+        assert_eq!(
+            shown("日", "", Meaning).as_deref(),
+            Some("don't worry about it   --   ")
+        );
+    }
 
     #[test]
     fn countdown_gradient_and_subpixel_wick() {

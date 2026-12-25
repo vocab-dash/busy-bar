@@ -86,6 +86,11 @@ impl ScriptProfile {
     }
 }
 
+/// Whether `text` has kanji, kana or hangul, whose letters are all about as wide as they are tall.
+pub fn has_square_letters(text: &str) -> bool {
+    !matches!(ScriptProfile::detect(text), ScriptProfile::Latin)
+}
+
 pub struct LedRenderer {
     pub(crate) font_system: FontSystem,
     pub(crate) swash_cache: SwashCache,

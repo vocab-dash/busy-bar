@@ -7,6 +7,7 @@ No computer to run it on? [`app/`](./app/README.md) is a smaller version that ru
 ## Features
 
 - **Pure-Rust 72×16 LED rendering (`cosmic-text`):** Renders CJK, Kana, Hangul, Hebrew, Devanagari, Telugu, and Latin from system Noto fonts with script-tuned local-contrast sharpening and accent-colored definitions — no `rsvg-convert` subprocess needed.
+- **Long words stay readable:** Japanese, Chinese and Korean words over five letters use the bar's own crisp 11-pixel font, scrolling from seven, rather than shrinking to fit.
 - **Local spoken audio (`ogg` + `opus` + `hound`):** Downloads raw `/audio/{lang}/{clip_id}.ogg` clips from Vocab Dash, decodes Ogg Opus → 44.1 kHz mono 16-bit PCM WAV via `libopus`, and plays them on the BUSY Bar speaker.
 - **Real-time `<1 s` SSE updates (`eventsource-stream`):** Subscribes to `/api/v1/busybar/events` so review progress updates immediately as you grade cards.
 - **Ambient countdown bars:** Matching 1 px left & right draining bars (`x=0` and `x=71`) transitioning smoothly from green → yellow → red with sub-pixel top-LED dimming. Hold the wheel (`OK`) to peek at the live `MM:SS` countdown and release to return; flip to **Apps** and hold `Start/Stop` to launch, or press `Back` / switch away to yield.
