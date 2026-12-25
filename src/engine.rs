@@ -32,10 +32,8 @@ const MAX_SNOOZES: u8 = 3;
 const APPS_SWITCH_POS: u32 = 3;
 const BLACK: &str = "#000000FF";
 const TRANSPARENT: &str = "#00000000";
-const AMBER: &str = "#F59E0BFF";
 const GOLD: &str = "#FCD34DFF";
 const RED: &str = "#FF1800FF";
-const ORANGE_RED: &str = "#FF5500FF";
 const EMERALD: &str = "#10B981FF";
 
 const RGB_BLACK: [u8; 3] = [0, 0, 0];
@@ -900,7 +898,7 @@ impl Engine {
                     let (bg, fg, led) = if self.flash_bright {
                         (RGB_AMBER, RGB_BLACK, GOLD)
                     } else {
-                        (RGB_BLACK, RGB_GOLD, AMBER)
+                        (RGB_BLACK, RGB_GOLD, BLACK)
                     };
                     let label = format!("REVIEW 0/{}", st.nudge.target.max(1));
                     let rgb = self.renderer.render_banner(bg, fg, &label, None);
@@ -914,7 +912,7 @@ impl Engine {
                         let (bg, fg, fil, led) = if self.flash_bright {
                             (RGB_RED, RGB_BLACK, RGB_BLACK, RED)
                         } else {
-                            (RGB_BLACK, RGB_RED, RGB_RED, ORANGE_RED)
+                            (RGB_BLACK, RGB_RED, RGB_RED, BLACK)
                         };
                         (
                             bg,

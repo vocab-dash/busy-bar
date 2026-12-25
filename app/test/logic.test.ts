@@ -90,6 +90,12 @@ test("it gets upset by degrees", () => {
     assert.ok(mood === 2 ? waits[150] < 700 : waits[0] > 3_000);
   }
   assert.ok(heard.size > 150);
+  // The bar's own blink takes half a second to go dark, too long for the fast ones.
+  for (const screen of [reviewScreen, finishScreen, progressScreen]) {
+    const s = parseState(raw({ nudge: { done: 1 } }), NOW);
+    assert.equal(screen(s, false).led, "#000000FF");
+    assert.notEqual(screen(s, true).led, "#000000FF");
+  }
   // The less time is left the faster, up to three flashes a second.
   const flashes = [1, 0.75, 0.5, 0.25, 0, -1].map((left) => flashMs(left, 750));
   assert.deepEqual([flashes[0], flashes[4], flashes[5]], [750, 170, 170]);

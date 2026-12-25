@@ -66,7 +66,6 @@ const BLACK = "#000000FF";
 const AMBER = "#F59E0BFF";
 const GOLD = "#FCD34DFF";
 const RED = "#FF1800FF";
-const ORANGE_RED = "#FF5500FF";
 const EMERALD = "#10B981FF";
 /** Sessions up to this size have drawn banners (`MAX_TARGET` in atlas.rs). */
 const MAX_TARGET = 30;
@@ -480,7 +479,7 @@ function progressBar(state: State, track: string, fill: string): Element[] {
 export function reviewScreen(state: State, bright: boolean): Screen {
   return {
     elements: banner(state, `review${bright ? 1 : 0}`, `REVIEW 0/${state.target}`, bright ? AMBER : BLACK, bright ? BLACK : GOLD),
-    led: bright ? GOLD : AMBER,
+    led: bright ? GOLD : BLACK,
   };
 }
 
@@ -491,7 +490,7 @@ export function finishScreen(state: State, bright: boolean): Screen {
       ...banner(state, `finish${state.done}_${bright ? 1 : 0}`, label, bright ? RED : BLACK, bright ? BLACK : RED),
       ...progressBar(state, "#450A0AFF", bright ? BLACK : RED),
     ],
-    led: bright ? RED : ORANGE_RED,
+    led: bright ? RED : BLACK,
   };
 }
 

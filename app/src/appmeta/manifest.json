@@ -2,7 +2,7 @@
   "format_version": 1,
   "id": "com.vocabdash.bar",
   "name": "Vocab Dash",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "api_version": "27.9.0",
   "description": "Review countdown, due words and reminders from Vocab Dash",
   "author": "Vocab Dash",
