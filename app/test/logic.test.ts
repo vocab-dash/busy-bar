@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import {
+  caughtUpScreen, chime, clock, countdownScreen, doneScreen, drawable, finishScreen, messageScreen, moodAfter,
+  parseState, parseTime, progressScreen, reviewScreen, wordScreen, type Letters, type Screen, type View,
+} from "../src/logic.ts";
+
+const letters: Letters = JSON.parse(readFileSync(new URL("../src/letters.json", import.meta.url), "utf8"));
+const NOW = Date.parse("2026-12-24T20:00:00Z");
+const raw = (over: any = {}) => ({
+  mode: "ambient",
+  server_time: "2026-12-24T20:00:10.123456789Z",
+  nudge: { target: 5, done: 0, due_count: 31, next_nudge_at: "2026-12-24T20:15:10.123456Z", ...over.nudge },
+  config: { language: "ja", nudge_every_mins: 30, rotate_secs: 30, enabled: true, nudge_enabled: true, ...over.config },
+  words: [{ spelling: "勉強", reading: "べんきょう", meaning: "study" }],
+});
+const state = parseState(raw(), NOW);
+const show = (spelling: string, view: View = "word", meaning = "study"): Screen =>
+  wordScreen(state, { spelling, reading: spelling, meaning }, view, letters, NOW);
+const pictures = (s: Screen) => s.elements.filter((e) => e.type === "animation").length;
+
+test("timestamps of any precision", () => {
+  assert.equal(parseTime("2026-12-24T20:00:00.123456789Z"), NOW + 123);
+  assert.equal(parseTime("2026-12-24T20:00:00Z"), NOW);
+  assert.equal(parseTime(null), null);
+});
+
+test("the countdown runs on the bar's clock", () => {
+  assert.equal(state.offset, 10_123);
+  assert.equal(show("勉強").elements.find((e) => e.id === "barl")?.height, 8);
+  assert.ok(countdownScreen(state, NOW));
+  assert.deepEqual([59, 900, 3600, 5400].map(clock), ["00:59", "15:00", "1h00", "1h30"]);
+});
+
+test("an event keeps the words", () => {
+  const { words, ...event } = raw({ nudge: { done: 3 } });
+  const next = parseState(event, NOW, state.words);
+  assert.deepEqual(next.words, state.words);
+  assert.equal(next.done, 3);
+  assert.equal(words.length, 1);
+});
+
+test("no countdown with reminders off", () => {
+  const off = parseState(raw({ config: { nudge_enabled: false } }), NOW);
+  assert.equal(countdownScreen(off, NOW), null);
+  assert.ok(!wordScreen(off, off.words[0], "word", letters, NOW).elements.some((e) => e.id === "barl"));
+});
+
+test("it gets upset by degrees", () => {
+  assert.deepEqual([0, 29_999, 30_000, 89_999, 90_000].map(moodAfter), [0, 0, 1, 1, 2]);
+  assert.deepEqual([0, 1].map((m) => chime(m as 0 | 1, 0).file), ["ask.snd", "impatient.snd"]);
+  assert.ok(chime(2, 0).gap < chime(1, 0).gap);
+});
+
+test("words use the drawn letters, and others the bar's font", () => {
+  // Five letters, and the dots of ず.
+  assert.equal(pictures(show("恥ずかしい")), 6);
+  // Longer ones are still up to the screen's width, then scroll.
+  const long = (word: string) => show(word).elements.find((e) => e.type === "text");
+  assert.equal(long("飛行機雲六字")?.scroll_rate, undefined);
+  assert.ok(long("気になさらないで")?.scroll_rate);
+  assert.equal(pictures(show("한국어")), 0);
+  assert.equal(pictures(show("niño")), 4);
+  assert.equal(pictures(show("x", "meaning", "study")), 5);
+  assert.equal(pictures(show("x", "meaning", "study; work")), 0);
+});
+
+test("scripts the bar can't draw show the meaning", () => {
+  assert.ok(!drawable("שלום") && !drawable("हिन्दी") && !drawable("తెలుగు"));
+  assert.equal(pictures(show("שלום", "word", "peace")), 5);
+});
+
+test("every element is one the bar's API takes", () => {
+  const some = parseState(raw({ nudge: { done: 2 } }), NOW);
+  const many = parseState(raw({ nudge: { done: 40, target: 100 } }), NOW);
+  const screens = [
+    show("勉強"), show("ペット", "reading"), show("x", "meaning", "to go"), show("x", "meaning", "a much longer one"),
+    countdownScreen(state, NOW)!, caughtUpScreen(state, letters, NOW), messageScreen("Add your token"),
+    ...[some, many].flatMap((s) => [progressScreen(s), doneScreen(s), reviewScreen(s, true), finishScreen(s, false)]),
+  ];
+  for (const { elements, led } of screens) {
+    assert.match(led, /^#[0-9A-F]{8}$/);
+    assert.equal(new Set(elements.map((e) => e.id)).size, elements.length);
+    for (const e of elements) {
+      for (const c of [e.color, ...((e.fill_colors as string[]) || [])]) if (c) assert.match(String(c), /^#[0-9A-F]{8}$/);
+      for (const v of [e.x, e.y, e.width, e.height]) if (v !== undefined) assert.ok(Number.isInteger(v), JSON.stringify(e));
+    }
+  }
+});

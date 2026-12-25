@@ -1,0 +1,26 @@
+{
+  "format_version": 1,
+  "version": 1,
+  "fields": {
+    "token": {
+      "label": "Device token",
+      "description": "From Vocab Dash: Settings, BUSY Bar. Starts with vdu_.",
+      "type": "string",
+      "default": "",
+      "max_length": 128,
+      "sensitive": true
+    },
+    "sound": {
+      "label": "Reminder sounds",
+      "type": "boolean",
+      "default": true
+    },
+    "server": {
+      "label": "Server",
+      "description": "Change only if you run your own Vocab Dash.",
+      "type": "string",
+      "default": "https://vocabdash.com",
+      "max_length": 128
+    }
+  }
+}

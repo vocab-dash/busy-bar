@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "id": "com.vocabdash.bar",
+  "name": "Vocab Dash",
+  "version": "0.1.0",
+  "api_version": "27.9.0",
+  "description": "Review countdown, due words and reminders from Vocab Dash",
+  "author": "Vocab Dash",
+  "heap_size_kib": 256
+}

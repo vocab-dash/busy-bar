@@ -1,5 +1,6 @@
 //! Standalone companion daemon (`vocab-dash-busybar`) connecting a Flipper BUSY Bar to Vocab Dash.
 
+pub mod atlas;
 pub mod audio;
 pub mod busybar;
 pub mod engine;

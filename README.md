@@ -2,6 +2,8 @@
 
 Standalone pure-Rust companion daemon (`vocab-dash-busybar`) connecting a **Flipper BUSY Bar** to your [Vocab Dash](https://vocabdash.com) account over USB, LAN Wi-Fi, or BUSY Cloud.
 
+No computer to run it on? [`app/`](./app/README.md) is a smaller version that runs on the bar itself.
+
 ## Features
 
 - **Pure-Rust 72×16 LED rendering (`cosmic-text`):** Renders CJK, Kana, Hangul, Hebrew, Devanagari, Telugu, and Latin from system Noto fonts with script-tuned local-contrast sharpening and accent-colored definitions — no `rsvg-convert` subprocess needed.

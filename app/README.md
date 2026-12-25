@@ -1,0 +1,65 @@
+# Vocab Dash on the BUSY Bar itself
+
+A JavaScript app that runs on the bar and needs only its Wi-Fi: no computer, no companion. It
+looks and works like the [companion](../README.md): the words due for review, draining edge bars
+to the next session, then a flashing reminder that gets louder until you review.
+
+Use this or the companion, not both at once: each draws on the screen and each snoozes the same
+reminder.
+
+## Install
+
+Needs firmware 1.3.1 or later and the bar on Wi-Fi. To build it: Rust, the Noto fonts the companion
+needs, and Node 24 or 25 (26 doesn't work yet).
+
+```bash
+npm install
+npm run letters        # draws src/animations and src/letters.json
+npm run build          # dist/com.vocabdash.bar.tgz
+npm run app:install    # over USB; or upload the .tgz in the bar's web page, Apps, Add app
+```
+
+1. In Vocab Dash, open Settings, BUSY Bar and make a device token (`vdu_...`).
+2. Open the bar's web page (http://10.0.4.20 over USB), then Apps, Vocab Dash, Settings, and paste it.
+3. On the bar, switch to Apps, choose Vocab Dash and press Start.
+
+How often it reminds you, the size of a session, the hours and which words it shows are in Vocab
+Dash's settings. The app's own settings are the token, sounds on or off, and the server.
+
+## Controls
+
+| Control | What it does |
+| --- | --- |
+| Wheel | Next or previous word |
+| Press the wheel | Word, reading, meaning |
+| Hold the wheel | The countdown, until you let go; in a session, snooze 5 minutes (up to 3 times) |
+| Start | Word, reading, meaning; or the next word, if Vocab Dash's settings say so |
+| Hold Start | Word, reading, meaning; in a session, snooze |
+| Back | Quit. It takes a second or two to end after the screen clears |
+
+## How it differs from the companion
+
+| | Companion | This app |
+| --- | --- | --- |
+| Progress as you review | At once | At once; within 5 to 12 seconds if the server's event stream drops |
+| Spoken words | Yes | No: the bar plays only raw sound, not the server's Ogg Opus |
+| Japanese words over 5 letters | Shrunk to fit | In the bar's crisp pixel font, scrolling from 7 |
+| Korean and Chinese | In Noto | In the bar's pixel font |
+| Hebrew, Hindi, Telugu, Klingon script | Yes | The meaning only: the bar's font has no letters for them |
+| Quiet when you're away (Home Assistant) | Yes | No: an app can't be called from outside |
+| Starting by itself | Holding Start on the Apps switcher | No: start it from Apps, again after leaving Apps or a restart |
+
+## Development
+
+`src/logic.ts` decides what to show and has no device calls; `src/main.ts` talks to the bar and the
+server. `npm test` and `npm run typecheck` check them. `npm run sounds` writes `src/sounds/` again.
+
+The bar has no Noto fonts and an app can't draw its own pixels quickly, so `npm run letters` draws
+each letter and banner with the companion's renderer (`../src/atlas.rs`) into the bar's animation
+files, one still picture a section. `scripts/kanji.txt` is the kanji it draws. After a change to
+`../src/render.rs`, draw them again.
+
+The [emulator](https://github.com/busy-app/busybar-emulator) runs the bar's own firmware and starts
+from source on Linux with `node --no-wasm-inlining --no-wasm-lazy-compilation packages/server/index.mjs`.
+`cargo run --release --example atlas -- <out.json> <word>...` writes the companion's frames for
+some words, to compare with its `/api/screen`.

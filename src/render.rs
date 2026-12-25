@@ -46,7 +46,7 @@ impl FrontView {
 }
 
 #[derive(Clone, Copy)]
-enum ScriptProfile {
+pub(crate) enum ScriptProfile {
     Kanji,
     Kana,
     Latin,
@@ -69,7 +69,7 @@ impl ScriptProfile {
         }
     }
 
-    fn weight(self) -> Weight {
+    pub(crate) fn weight(self) -> Weight {
         match self {
             Self::Kanji => Weight::NORMAL,
             Self::Kana | Self::Latin => Weight::MEDIUM,
@@ -77,7 +77,7 @@ impl ScriptProfile {
     }
 
     /// `(unsharp_amount, noise_floor, stroke_gamma)` tuned for 16 px LED legibility.
-    fn contrast(self) -> (f32, f32, f32) {
+    pub(crate) fn contrast(self) -> (f32, f32, f32) {
         match self {
             Self::Kanji => (1.15, 0.18, 0.85),
             Self::Kana => (0.45, 0.14, 0.90),
@@ -87,8 +87,8 @@ impl ScriptProfile {
 }
 
 pub struct LedRenderer {
-    font_system: FontSystem,
-    swash_cache: SwashCache,
+    pub(crate) font_system: FontSystem,
+    pub(crate) swash_cache: SwashCache,
 }
 
 impl Default for LedRenderer {
@@ -490,18 +490,18 @@ fn digit_5x9(ch: char) -> [u8; 9] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum KanaMark {
+pub(crate) enum KanaMark {
     Dakuten,
     Handakuten,
 }
 
-struct GlyphBox {
-    left: i32,
-    right: i32,
-    mark: Option<(char, KanaMark)>,
+pub(crate) struct GlyphBox {
+    pub(crate) left: i32,
+    pub(crate) right: i32,
+    pub(crate) mark: Option<(char, KanaMark)>,
 }
 
-fn decompose_kana_char(ch: char) -> Option<(char, KanaMark)> {
+pub(crate) fn decompose_kana_char(ch: char) -> Option<(char, KanaMark)> {
     use KanaMark::{Dakuten as D, Handakuten as H};
     let pair = match ch {
         'が' => ('か', D),
@@ -578,7 +578,7 @@ fn decompose_voiced_kana(text: &str) -> (String, Vec<(usize, char, KanaMark)>) {
 
 /// Stamps pixel-crisp dakuten (`゛`) and hollow-ring handakuten (`゜`) marks at the top-right of
 /// each decomposed kana, scaling cleanly down to 8 px long words without clipping neighbors.
-fn stamp_kana_marks(alpha: &mut [f32], boxes: &[GlyphBox], font_size: f32) {
+pub(crate) fn stamp_kana_marks(alpha: &mut [f32], boxes: &[GlyphBox], font_size: f32) {
     let compact = font_size <= 10.5;
     for (idx, gb) in boxes.iter().enumerate() {
         let Some((base_ch, mark)) = gb.mark else {
@@ -629,7 +629,7 @@ fn enhance_local_contrast(alpha: &[f32], profile: ScriptProfile) -> Vec<f32> {
     enhance_local_contrast_params(alpha, profile.contrast())
 }
 
-fn enhance_local_contrast_params(
+pub(crate) fn enhance_local_contrast_params(
     alpha: &[f32],
     (amount, floor, gamma): (f32, f32, f32),
 ) -> Vec<f32> {
