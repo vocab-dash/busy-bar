@@ -4,8 +4,8 @@ A JavaScript app that runs on the bar and needs only its Wi-Fi: no computer, no 
 looks and works like the [companion](../README.md): the words due for review, draining edge bars
 to the next session, then a flashing reminder that gets louder until you review.
 
-Use this or the companion, not both at once: each draws on the screen and each snoozes the same
-reminder.
+Both can be set up on one bar. While the bar is plugged into the computer the companion runs on,
+the companion has the screen and this app keeps quiet under it; unplugged, the app has it.
 
 ## Install
 
@@ -41,7 +41,7 @@ Dash's settings. The app's own settings are the token, sounds on or off, and the
 
 | | Companion | This app |
 | --- | --- | --- |
-| Progress as you review | At once | At once; within 5 to 12 seconds if the server's event stream drops |
+| Progress as you review | At once | Within a second or two in a session; the first review outside one, within about 12 seconds |
 | Spoken words | Yes | No: the bar plays only raw sound, not the server's Ogg Opus |
 | Korean and Chinese | In Noto | In the bar's pixel font |
 | Hebrew, Hindi, Telugu, Klingon script | Yes | The meaning only: the bar's font has no letters for them |
@@ -49,6 +49,13 @@ Dash's settings. The app's own settings are the token, sounds on or off, and the
 | Starting by itself | Holding Start on the Apps switcher | No: start it from Apps, again after leaving Apps or a restart |
 
 ## Development
+
+Firmware 1.5.1 has a bug that shapes how the app talks to the server: closing an app from outside
+(the switch, the web page) while it's reading a reply's body leaves the script engine dead, and the
+bar shows "JS fatal error, restart device" until it's restarted. So the app doesn't use the server's
+event stream, and reads a body only once it's all there (`body` in `src/main.ts`). The firmware's
+own source has a fix for streams that isn't in a release yet. The emulator doesn't show the bug;
+test on a bar by opening the app and turning the switch away, many times over.
 
 `src/logic.ts` decides what to show and has no device calls; `src/main.ts` talks to the bar and the
 server. `npm test` and `npm run typecheck` check them. `npm run sounds` writes `src/sounds/` again.

@@ -14,7 +14,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub const APP_NAME: &str = "vocab-dash";
-pub const DRAW_PRIORITY: u8 = 50;
+/// Above the 50 the app on the bar itself (`app/`) draws at, so the companion takes its place.
+pub const DRAW_PRIORITY: u8 = 60;
+/// The app on the bar itself.
+pub const BAR_APP: &str = "com.vocabdash.bar";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Transport {
@@ -45,6 +48,9 @@ impl Transport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
+    /// The connection to the bar opened, or was lost (unplugged).
+    Connected,
+    Disconnected,
     ButtonPress,
     ButtonRelease,
     ButtonShort,
@@ -241,8 +247,34 @@ impl BusybarClient {
         Ok(())
     }
 
+    /// Whether `app` has the bar's screen.
+    pub async fn is_showing(&self, app: &str) -> bool {
+        // With nothing drawn the bar answers every name alike, so one nobody has tells that apart.
+        self.may_be_showing(app).await && !self.may_be_showing("vocab-dash-nobody").await
+    }
+
+    /// Asking to remove an element that no app has changes nothing, and the bar complains of the
+    /// element if `app` has the screen or nothing does, and of the app if another has it.
+    async fn may_be_showing(&self, app: &str) -> bool {
+        let Ok(headers) = self.auth_headers() else {
+            return false;
+        };
+        let request = self
+            .http
+            .delete(self.url("/display/draw"))
+            .headers(headers)
+            .json(&json!({ "application_name": app, "element_ids": ["none"] }));
+        match request.send().await {
+            Ok(resp) => resp
+                .text()
+                .await
+                .is_ok_and(|body| body.contains("non-existent")),
+            Err(_) => false,
+        }
+    }
+
     pub async fn clear_all(&self) {
-        let url = format!("{}?app_id={APP_NAME}", self.url("/display/draw"));
+        let url = format!("{}?application_name={APP_NAME}", self.url("/display/draw"));
         if let Ok(h) = self.auth_headers() {
             let _ = self.http.delete(&url).headers(h).send().await;
         }
@@ -261,7 +293,7 @@ impl BusybarClient {
                     Ok(()) => backoff = Duration::from_secs(2),
                     Err(e) => tracing::debug!("BUSY Bar WS ({ws_url}) unavailable: {e:#}"),
                 }
-                if tx.is_closed() {
+                if tx.send(InputEvent::Disconnected).await.is_err() {
                     break;
                 }
                 tokio::time::sleep(backoff).await;
@@ -279,6 +311,7 @@ async fn listen_ws(ws_url: &str, headers: &HeaderMap, tx: &mpsc::Sender<InputEve
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
     ws.send(Message::Text(r#"{"enable": true}"#.into())).await?;
     tracing::info!("connected to BUSY Bar WebSocket at {ws_url}");
+    let _ = tx.send(InputEvent::Connected).await;
     let mut tracker = ButtonTracker;
     while let Some(msg) = ws.next().await {
         match msg? {
@@ -569,12 +602,15 @@ pub fn scrolling_text(id: &str, x: i32, y: i32, width: u32, s: &str, color: &str
     json!({
         "id": id, "display": "front", "type": "text",
         "x": x, "y": y, "align": "mid_left", "width": width,
-        "text": s, "font": "global", "color": color, "scroll_rate": 780
+        "text": s, "font": "global", "color": color, "scroll_rate": 780,
+        // Time to read the start, each time round.
+        "scroll_start_delay": 2000, "scroll_repeat_delay": 2000
     })
 }
 
-pub fn image(id: &str, path: &str) -> Value {
-    json!({ "id": id, "display": "front", "type": "image", "x": 0, "y": 0, "align": "top_left", "path": path })
+/// The whole front screen as XPM text (`render::xpm`).
+pub fn frame(xpm: &str) -> Value {
+    json!({ "id": "front", "display": "front", "type": "xpmbitmap", "x": 0, "y": 0, "align": "top_left", "data": xpm })
 }
 
 #[cfg(test)]

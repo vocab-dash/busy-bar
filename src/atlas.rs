@@ -30,12 +30,43 @@ const LATIN_SIZES: [f32; 5] = [13.0, 12.0, 11.0, 10.0, 9.0];
 
 struct Picture {
     name: String,
-    /// BGRA.
+    /// `depth` bytes a pixel: blue, green, red and, with four, how opaque it is.
     pixels: Vec<u8>,
 }
 
+/// The firmware's run-length encoding (`lib/toolbox/rle_encode`), in units of one pixel: a count
+/// and the pixel it repeats, or a count with the top bit set and that many pixels as they are.
+fn run_lengths(pixels: &[u8], depth: usize) -> Vec<u8> {
+    let px: Vec<&[u8]> = pixels.chunks(depth).collect();
+    let run = |at: usize| {
+        px[at..]
+            .iter()
+            .take(127)
+            .take_while(|p| **p == px[at])
+            .count()
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < px.len() {
+        let same = run(at);
+        if same >= 3 {
+            out.push(same as u8);
+            out.extend(px[at]);
+            at += same;
+            continue;
+        }
+        let from = at;
+        while at < px.len() && at - from < 127 && run(at) < 3 {
+            at += 1;
+        }
+        out.push(0x80 | (at - from) as u8);
+        px[from..at].iter().for_each(|p| out.extend(*p));
+    }
+    out
+}
+
 /// The firmware's `lib/anim_file/anim_file_format.h`, one frame a section.
-fn write_anim(path: &Path, width: usize, pictures: &[Picture]) -> Result<()> {
+fn write_anim(path: &Path, width: usize, depth: usize, pictures: &[Picture]) -> Result<()> {
     let mut names: Vec<(&str, usize, usize)> = vec![("default", 0, pictures.len() - 1)];
     names.extend(
         pictures
@@ -49,20 +80,30 @@ fn write_anim(path: &Path, width: usize, pictures: &[Picture]) -> Result<()> {
     let mut longest = 0;
     for p in pictures {
         offsets.push((HEADER + table + frames.len()) as u32);
-        longest = longest.max(p.pixels.len());
-        // Raw pixels, every one present.
-        frames.push(1 << 4);
+        let runs = run_lengths(&p.pixels, depth);
+        let (encoding, data) = if runs.len() < p.pixels.len() {
+            (1, &runs)
+        } else {
+            (0, &p.pixels)
+        };
+        longest = longest.max(data.len());
+        // Every pixel present.
+        frames.push(1 << 4 | encoding);
         frames.extend(0u16.to_le_bytes());
-        frames.extend((p.pixels.len() as u16).to_le_bytes());
-        frames.extend(&p.pixels);
+        frames.extend((data.len() as u16).to_le_bytes());
+        frames.extend(data);
     }
     let mut out = b"bicycle1".to_vec();
-    out.extend([0, width as u8, FRONT_H as u8, 2]);
+    out.extend([
+        0,
+        width as u8,
+        FRONT_H as u8,
+        if depth == 3 { 0 } else { 2 },
+    ]);
     out.extend(0u16.to_le_bytes());
     out.extend((longest as u16).to_le_bytes());
-    // Frames a second: how soon the bar moves to another section of the same file. It does so only
-    // between frames, and only in a looping animation.
-    out.extend([10, 0]);
+    // Frames a second: only how soon a picture is first drawn, as the app plays each once.
+    out.extend([30, 0]);
     for v in [table, frames.len(), names.len(), pictures.len()] {
         out.extend((v as u32).to_le_bytes());
     }
@@ -140,6 +181,18 @@ fn draw(
 }
 
 /// Black with the letter cut out of it: the app puts the color behind.
+/// A letter in the white of words, which is all kanji are shown in: smaller than a stencil.
+fn white(name: String, alpha: &[f32], width: usize) -> Picture {
+    let mut pixels = Vec::with_capacity(width * FRONT_H * 3);
+    for y in 0..FRONT_H {
+        for x in 0..width {
+            let cover = alpha[y * FRONT_W + AT + x];
+            pixels.extend([237.0, 247.0, 255.0].map(|c: f32| (c * cover).round() as u8));
+        }
+    }
+    Picture { name, pixels }
+}
+
 fn stencil(name: String, alpha: &[f32], width: usize) -> Picture {
     let mut pixels = Vec::with_capacity(width * FRONT_H * 4);
     for y in 0..FRONT_H {
@@ -184,11 +237,17 @@ fn square_letters(
                     ink.push(char::from_digit(cell.top.min(15) as u32, 16).unwrap());
                     ink.push(char::from_digit(cell.bottom as u32, 16).unwrap());
                 }
-                pictures.push(stencil(i.to_string(), &sharp, (size + dx).ceil() as usize));
+                let width = (size + dx).ceil() as usize;
+                pictures.push(if style == 'k' {
+                    white(i.to_string(), &sharp, width)
+                } else {
+                    stencil(i.to_string(), &sharp, width)
+                });
             }
             write_anim(
                 &dir.join(format!("{style}{index}_{block}.anim")),
                 (size + dx).ceil() as usize,
+                if style == 'k' { 3 } else { 4 },
                 &pictures,
             )?;
         }
@@ -237,7 +296,7 @@ fn marks(dir: &Path) -> Result<()> {
             });
         }
     }
-    write_anim(&dir.join("marks.anim"), 8, &set)
+    write_anim(&dir.join("marks.anim"), 8, 4, &set)
 }
 
 fn latin_letters(
@@ -277,7 +336,7 @@ fn latin_letters(
                 }
                 pictures.push(picture);
             }
-            write_anim(&dir.join(format!("l{size}_{q}.anim")), 16, &pictures)?;
+            write_anim(&dir.join(format!("l{size}_{q}.anim")), 16, 4, &pictures)?;
         }
         data.insert(
             format!("{size}"),
@@ -287,17 +346,14 @@ fn latin_letters(
     Ok(data)
 }
 
-fn banner(name: String, png: &[u8]) -> Result<Picture> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
-    let mut rgb = vec![0; FRONT_W * FRONT_H * 3];
-    reader.next_frame(&mut rgb)?;
+fn banner(name: String, rgb: &[u8]) -> Picture {
     let pixels = rgb
         .as_chunks::<3>()
         .0
         .iter()
-        .flat_map(|&[r, g, b]| [b, g, r, 255])
+        .flat_map(|&[r, g, b]| [b, g, r])
         .collect();
-    Ok(Picture { name, pixels })
+    Picture { name, pixels }
 }
 
 fn banners(r: &mut LedRenderer, dir: &Path) -> Result<()> {
@@ -314,34 +370,40 @@ fn banners(r: &mut LedRenderer, dir: &Path) -> Result<()> {
         let mut set = vec![
             banner(
                 "review1".into(),
-                &r.render_banner_png(AMBER, BLACK, &review, None)?,
-            )?,
+                &r.render_banner(AMBER, BLACK, &review, None),
+            ),
             banner(
                 "review0".into(),
-                &r.render_banner_png(BLACK, GOLD, &review, None)?,
-            )?,
+                &r.render_banner(BLACK, GOLD, &review, None),
+            ),
             banner(
                 "done".into(),
-                &r.render_banner_png(EMERALD, BLACK, &format!("DONE {n}/{n}"), None)?,
-            )?,
+                &r.render_banner(EMERALD, BLACK, &format!("DONE {n}/{n}"), None),
+            ),
         ];
         for x in 1..=n {
             let finish = format!("FINISH {x}/{n}");
             set.push(banner(
                 format!("finish{x}_1"),
-                &r.render_banner_png(RED, BLACK, &finish, bar)?,
-            )?);
+                &r.render_banner(RED, BLACK, &finish, bar),
+            ));
             set.push(banner(
                 format!("finish{x}_0"),
-                &r.render_banner_png(BLACK, RED, &finish, bar)?,
-            )?);
+                &r.render_banner(BLACK, RED, &finish, bar),
+            ));
             set.push(banner(
                 format!("at{x}"),
-                &r.render_banner_png(BLACK, WHITE, &format!("{x}/{n}"), bar)?,
-            )?);
+                &r.render_banner(BLACK, WHITE, &format!("{x}/{n}"), bar),
+            ));
         }
-        write_anim(&dir.join(format!("b{n}.anim")), FRONT_W, &set)?;
+        write_anim(&dir.join(format!("b{n}.anim")), FRONT_W, 3, &set)?;
     }
+    let notices: Vec<Picture> = ["SNOOZE 1/3", "SNOOZE 2/3", "SNOOZE 3/3", "NO SNOOZE"]
+        .iter()
+        .enumerate()
+        .map(|(i, label)| banner(i.to_string(), &r.render_banner(BLACK, GOLD, label, None)))
+        .collect();
+    write_anim(&dir.join("notice.anim"), FRONT_W, 3, &notices)?;
     Ok(())
 }
 

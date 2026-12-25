@@ -21,10 +21,7 @@ fn main() -> anyhow::Result<()> {
             ("reading", FrontView::Reading),
             ("meaning", FrontView::Meaning),
         ] {
-            let png = r.render_front_png(Language::Japanese, w, w, w, view, None)?;
-            let mut reader = png::Decoder::new(std::io::Cursor::new(&png)).read_info()?;
-            let mut rgb = vec![0u8; 72 * 16 * 3];
-            reader.next_frame(&mut rgb)?;
+            let rgb = r.render_front(Language::Japanese, w, w, w, view, None);
             frames.insert(format!("{key}:{w}"), rgb.into());
         }
     }

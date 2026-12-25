@@ -1,8 +1,7 @@
-//! Pure-Rust 72×16 RGB PNG renderer for the Flipper BUSY Bar front LED matrix using `cosmic-text`
+//! Pure-Rust 72×16 RGB renderer for the Flipper BUSY Bar front LED matrix using `cosmic-text`
 //! (system Noto Sans / Noto Sans CJK fonts, HarfBuzz shaping, script-tuned local-contrast
 //! sharpening, and accent-colored definitions).
 
-use anyhow::Result;
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
 };
@@ -110,7 +109,7 @@ impl LedRenderer {
         }
     }
 
-    pub fn render_front_png(
+    pub fn render_front(
         &mut self,
         language: Language,
         spelling: &str,
@@ -118,7 +117,7 @@ impl LedRenderer {
         meaning: &str,
         view: FrontView,
         wick: Option<WickPixels>,
-    ) -> Result<Vec<u8>> {
+    ) -> Vec<u8> {
         let text = match view {
             FrontView::Word => spelling,
             FrontView::Reading if !reading.is_empty() => reading,
@@ -279,17 +278,12 @@ impl LedRenderer {
         if let Some(w) = wick {
             paint_edge_wicks(&mut rgb, w);
         }
-        encode_rgb_png(&rgb)
+        rgb
     }
 
-    /// Renders the hold-to-peek `MM:SS` / `XhMM` countdown directly into a 72×16 RGB PNG so
+    /// Renders the hold-to-peek `MM:SS` / `XhMM` countdown directly into a 72×16 frame so
     /// switching between Word and Countdown updates the same `"front"` element with zero flash.
-    pub fn render_countdown_png(
-        &self,
-        label: &str,
-        color: [u8; 3],
-        wick: WickPixels,
-    ) -> Result<Vec<u8>> {
+    pub fn render_countdown(&self, label: &str, color: [u8; 3], wick: WickPixels) -> Vec<u8> {
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
         paint_edge_wicks(&mut rgb, wick);
 
@@ -315,29 +309,29 @@ impl LedRenderer {
             }
             cx += gw + spacing;
         }
-        encode_rgb_png(&rgb)
+        rgb
     }
 
     /// Renders just the black background and optional matching left+right 1 px countdown bars so
-    /// native scrolling text overlays share the exact same `"front"` PNG element as static views.
-    pub fn render_chrome_png(&self, wick: Option<WickPixels>) -> Result<Vec<u8>> {
+    /// native scrolling text overlays share the exact same `"front"` element as static views.
+    pub fn render_chrome(&self, wick: Option<WickPixels>) -> Vec<u8> {
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
         if let Some(w) = wick {
             paint_edge_wicks(&mut rgb, w);
         }
-        encode_rgb_png(&rgb)
+        rgb
     }
 
     /// Renders a centered status banner (`REVIEW 0/5`, `3/5`, `FINISH 3/5`, `DONE 5/5`, or blank)
-    /// into a 72×16 PNG so EVERY display mode shares the exact same `"front"` element with zero
+    /// into a 72×16 frame so EVERY display mode shares the exact same `"front"` element with zero
     /// layout changes and zero screen flashes.
-    pub fn render_banner_png(
+    pub fn render_banner(
         &mut self,
         bg: [u8; 3],
         fg: [u8; 3],
         label: &str,
         progress_bar: Option<([u8; 3], [u8; 3], u32)>,
-    ) -> Result<Vec<u8>> {
+    ) -> Vec<u8> {
         let mut rgb = vec![0u8; FRONT_W * FRONT_H * 3];
         for px in rgb.as_chunks_mut::<3>().0 {
             *px = bg;
@@ -439,7 +433,7 @@ impl LedRenderer {
             }
         }
 
-        encode_rgb_png(&rgb)
+        rgb
     }
 }
 
@@ -465,15 +459,61 @@ fn paint_edge_wicks(rgb: &mut [u8], w: WickPixels) {
     }
 }
 
-fn encode_rgb_png(rgb: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, FRONT_W as u32, FRONT_H as u32);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header()?.write_image_data(rgb)?;
+/// The frame as the XPM text the bar draws directly, with no file to store first. XPM on the bar
+/// has at most 32 colors, so the closest are merged until that many are left.
+pub fn xpm(rgb: &[u8]) -> String {
+    const NAMES: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    let pixels = rgb.as_chunks::<3>().0;
+    let mut colors: Vec<([u8; 3], usize)> = Vec::new();
+    for px in pixels {
+        match colors.iter_mut().find(|(c, _)| c == px) {
+            Some((_, n)) => *n += 1,
+            None => colors.push((*px, 1)),
+        }
     }
-    Ok(out)
+    let apart = |a: &[u8; 3], b: &[u8; 3]| -> i32 {
+        (0..3)
+            .map(|i| (i32::from(a[i]) - i32::from(b[i])).pow(2))
+            .sum()
+    };
+    while colors.len() > NAMES.len() {
+        let mut closest = (i32::MAX, 0, 1);
+        for i in 0..colors.len() {
+            for j in i + 1..colors.len() {
+                let d = apart(&colors[i].0, &colors[j].0);
+                if d < closest.0 {
+                    closest = (d, i, j);
+                }
+            }
+        }
+        // The rarer of the two goes.
+        let (_, i, j) = closest;
+        let gone = if colors[i].1 < colors[j].1 { i } else { j };
+        let n = colors[gone].1;
+        colors[i + j - gone].1 += n;
+        colors.remove(gone);
+    }
+    let mut out = format!("! XPM2\n{FRONT_W} {FRONT_H} {} 1\n", colors.len());
+    for ((c, _), name) in colors.iter().zip(NAMES) {
+        out += &format!(
+            "{} c #{:02X}{:02X}{:02X}\n",
+            char::from(*name),
+            c[0],
+            c[1],
+            c[2]
+        );
+    }
+    for row in pixels.chunks(FRONT_W) {
+        for px in row {
+            let nearest = (0..colors.len())
+                .min_by_key(|&i| apart(&colors[i].0, px))
+                .unwrap_or(0);
+            out.push(char::from(NAMES[nearest]));
+        }
+        out.push('\n');
+    }
+    out.truncate(out.len() - 1);
+    out
 }
 
 fn digit_5x9(ch: char) -> [u8; 9] {
@@ -695,43 +735,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_kanji_and_accent_meaning_pngs() {
+    fn renders_kanji_and_accent_meanings() {
         let mut r = LedRenderer::new();
-        let word = r
-            .render_front_png(
-                Language::Japanese,
-                "図書館",
-                "としょかん",
-                "library",
-                FrontView::Word,
-                None,
-            )
-            .unwrap();
-        let meaning = r
-            .render_front_png(
-                Language::Japanese,
-                "図書館",
-                "としょかん",
-                "library",
-                FrontView::Meaning,
-                None,
-            )
-            .unwrap();
-        assert_eq!(&word[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(&meaning[..8], b"\x89PNG\r\n\x1a\n");
-
-        let decode = |bytes: &[u8]| {
-            let mut dec = png::Decoder::new(std::io::Cursor::new(bytes))
-                .read_info()
-                .unwrap();
-            let mut buf = vec![0; dec.output_buffer_size().unwrap()];
-            let info = dec.next_frame(&mut buf).unwrap();
-            assert_eq!((info.width, info.height), (FRONT_W as u32, FRONT_H as u32));
-            buf.truncate(info.buffer_size());
-            buf
-        };
-        let word_rgb = decode(&word);
-        let meaning_rgb = decode(&meaning);
+        let word_rgb = r.render_front(
+            Language::Japanese,
+            "図書館",
+            "としょかん",
+            "library",
+            FrontView::Word,
+            None,
+        );
+        let meaning_rgb = r.render_front(
+            Language::Japanese,
+            "図書館",
+            "としょかん",
+            "library",
+            FrontView::Meaning,
+            None,
+        );
+        assert_eq!(word_rgb.len(), FRONT_W * FRONT_H * 3);
+        for frame in [&word_rgb, &meaning_rgb] {
+            let xpm = xpm(frame);
+            let lines: Vec<&str> = xpm.split('\n').collect();
+            let colors: usize = lines[1].split(' ').nth(2).unwrap().parse().unwrap();
+            assert!((2..=32).contains(&colors), "{}", lines[1]);
+            assert_eq!(lines.len(), 2 + colors + FRONT_H);
+            assert!(lines[2 + colors..].iter().all(|l| l.len() == FRONT_W));
+        }
         let lit_word = word_rgb
             .as_chunks::<3>()
             .0

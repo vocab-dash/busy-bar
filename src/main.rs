@@ -109,6 +109,10 @@ async fn main() -> Result<()> {
     sec.tick().await;
     flash.tick().await;
 
+    // The first click moves at once; a spin moves on every WHEEL_STEP by the clicks since, rather
+    // than waiting for the wheel to rest.
+    const WHEEL_STEP: Duration = Duration::from_millis(80);
+    let mut last_step = tokio::time::Instant::now();
     let mut pending_wheel_delta: isize = 0;
     let wheel_timer = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(wheel_timer);
@@ -123,9 +127,19 @@ async fn main() -> Result<()> {
     let btn_hold_timer = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(btn_hold_timer);
 
+    // Ctrl-C, or a service manager's stop. What is left on the bar would cover the app on it.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    };
+    tokio::pin!(stop);
+
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut stop => {
                 tracing::info!("shutting down; clearing BUSY Bar display");
                 engine.clear_display().await;
                 break;
@@ -142,12 +156,16 @@ async fn main() -> Result<()> {
             }
             Some(ev) = input_rx.recv() => match ev {
                 InputEvent::WheelNext => {
+                    if pending_wheel_delta == 0 {
+                        wheel_timer.as_mut().reset(last_step + WHEEL_STEP);
+                    }
                     pending_wheel_delta = (pending_wheel_delta + 1).clamp(-12, 12);
-                    wheel_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(80));
                 }
                 InputEvent::WheelPrev => {
+                    if pending_wheel_delta == 0 {
+                        wheel_timer.as_mut().reset(last_step + WHEEL_STEP);
+                    }
                     pending_wheel_delta = (pending_wheel_delta - 1).clamp(-12, 12);
-                    wheel_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(80));
                 }
                 InputEvent::WheelPress => {
                     ok_pressed = true;
@@ -201,6 +219,7 @@ async fn main() -> Result<()> {
                 if let Err(e) = engine.step_delta(delta).await {
                     tracing::warn!("wheel delta {delta} failed: {e:#}");
                 }
+                last_step = tokio::time::Instant::now();
             }
             _ = poll.tick() => {
                 if let Err(e) = engine.sync_state().await {
@@ -211,6 +230,9 @@ async fn main() -> Result<()> {
                 let res = if engine.next_nudge_due_now() { engine.sync_state().await } else { engine.tick_1s().await };
                 if let Err(e) = res {
                     tracing::warn!("1s tick failed: {e:#}");
+                }
+                if let Err(e) = engine.tick_handover().await {
+                    tracing::warn!("handover failed: {e:#}");
                 }
             }
             _ = flash.tick(), if engine.is_nudging_alarm_active() => {

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   caughtUpScreen, chime, clock, countdownScreen, doneScreen, drawable, finishScreen, messageScreen, moodAfter,
-  parseState, parseTime, progressScreen, reviewScreen, wordScreen, type Letters, type Screen, type View,
+  parseState, parseTime, progressScreen, respell, reviewScreen, snoozeScreen, wordScreen, type Letters, type Screen, type View,
 } from "../src/logic.ts";
 
 const letters: Letters = JSON.parse(readFileSync(new URL("../src/letters.json", import.meta.url), "utf8"));
@@ -41,6 +41,17 @@ test("an event keeps the words", () => {
   assert.equal(words.length, 1);
 });
 
+test("another picture of the same file is spelled another way, and the same one kept", () => {
+  const at = (path: string, section: string): any => ({ id: "c0", type: "animation", path, section });
+  const next = (e: any, before: any) => (respell(e, before), e.path);
+  assert.equal(next(at("a/x.anim", "1"), undefined), "a/x.anim");
+  assert.equal(next(at("a/x.anim", "1"), at("a/x.anim", "1")), "a/x.anim");
+  assert.equal(next(at("a/x.anim", "2"), at("a/x.anim", "1")), "a//x.anim");
+  assert.equal(next(at("a/x.anim", "2"), at("a//x.anim", "2")), "a//x.anim");
+  assert.equal(next(at("a/x.anim", "3"), at("a//x.anim", "2")), "a/x.anim");
+  assert.equal(next(at("a/y.anim", "3"), at("a//x.anim", "2")), "a/y.anim");
+});
+
 test("no countdown with reminders off", () => {
   const off = parseState(raw({ config: { nudge_enabled: false } }), NOW);
   assert.equal(countdownScreen(off, NOW), null);
@@ -76,7 +87,7 @@ test("every element is one the bar's API takes", () => {
   const many = parseState(raw({ nudge: { done: 40, target: 100 } }), NOW);
   const screens = [
     show("勉強"), show("ペット", "reading"), show("x", "meaning", "to go"), show("x", "meaning", "a much longer one"),
-    countdownScreen(state, NOW)!, caughtUpScreen(state, letters, NOW), messageScreen("Add your token"),
+    countdownScreen(state, NOW)!, caughtUpScreen(state, letters, NOW), messageScreen("Add your token"), snoozeScreen(1), snoozeScreen(4),
     ...[some, many].flatMap((s) => [progressScreen(s), doneScreen(s), reviewScreen(s, true), finishScreen(s, false)]),
   ];
   for (const { elements, led } of screens) {

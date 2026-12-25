@@ -4,19 +4,21 @@ import manifest from "./appmeta/manifest.json";
 import letters from "./letters.json";
 import {
   caughtUpScreen, CELEBRATE_MS, chime, countdownScreen, doneScreen, finishScreen, FLASH_MS, hide,
-  MAX_SNOOZES, messageScreen, moodAfter, parseState, progressScreen, reviewScreen, SNOOZE_MINS,
+  MAX_SNOOZES, messageScreen, moodAfter, parseState, progressScreen, respell, reviewScreen, SNOOZE_MINS, snoozeScreen,
   STALL_GIVE_UP_MS, STALL_MS, wordScreen, type Element, type Screen, type State, type View,
 } from "./logic.ts";
 
 const APP = manifest.id;
 const BAR = `http://${__BUSY_ADDR__}/api`;
-/** From one reply to the next request; a request itself takes the bar a second or two. */
+/** From one reply to the next request; a request itself takes the bar a second or so. */
 const POLL_MS = 10_000;
-const POLL_NUDGING_MS = 3_000;
-/** While the server is telling us of changes, only in case one was missed. */
-const POLL_LISTENING_MS = 30_000;
-/** How long to go on polling alone when the server lets its stream go quiet, which the bar cuts off. */
-const NO_STREAM_MS = 600_000;
+/** In a session, and for a while after anything changes: one request after another. */
+const POLL_LIVELY_MS = 250;
+const LIVELY_MS = 120_000;
+/** From a reply's headers until its body is surely in. See `body`. */
+const BODY_MS = 200;
+const CHECK_MS = 2_000;
+const NOTICE_MS = 1_500;
 
 let token = "";
 let server = "";
@@ -27,16 +29,10 @@ let problem: string | null = "Connecting to Vocab Dash";
 let connected = false;
 let failures = 0;
 let nextPoll = 0;
+let nextPower = 0;
 let polling = false;
-/** Something changed while a request was out, so its reply may be old. */
-let changed = false;
-/** The server's stream is open and staying open. */
-let listening = false;
-let streaming = false;
-/** Names this run's event stream, to end it by. */
-const STREAM = `bar-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
-let nextListen = Infinity;
-let listenFailures = 0;
+/** Until when reviews are likely, so the server is asked often. */
+let livelyUntil = 0;
 /** Snooze pressed while a request was out; it goes next. */
 let snoozeWaiting = false;
 let dueAsked: number | null = null;
@@ -56,6 +52,14 @@ let nextChime = 0;
 
 let stopped = false;
 let drawing = false;
+/** Something to draw came up while a draw was out. */
+let redrawNeeded = false;
+let drawnAt = 0;
+/** The companion draws at 60, over this. Unplugged from it, what it left is drawn over in turn. */
+let priority = 50;
+/** Something else has the screen: the companion, most likely. This keeps quiet until it's gone. */
+let covered = false;
+let notice: { count: number; until: number } | null = null;
 /** What the bar has: each element as sent, by id. */
 let shown: Record<string, { sent: string; element: Element }> = {};
 let shownLed = "";
@@ -69,50 +73,95 @@ const BACK: Element = {
 const report = (what: string, err: unknown) =>
   console.error(`${APP}: ${what}: ${err instanceof Error ? err.message : String(err)}`);
 
-async function bar(method: string, path: string, body?: unknown) {
+/**
+ * Reads a reply once all of it has come. Firmware 1.5.1 stops every app until the bar is restarted
+ * ("JS fatal error") if one is closed from outside, by the switch or the web page, while a read is
+ * waiting for data; waiting for a reply's headers or on a timer is safe. So nothing here holds a
+ * stream open, and a body nobody needs isn't read.
+ */
+async function body(res: Response): Promise<string> {
+  await new Promise<void>((done) => setTimeout(done, BODY_MS));
+  return res.text();
+}
+
+/** Asks the bar for something to be done. */
+async function bar(method: string, path: string, content?: unknown): Promise<Response> {
   const res = await fetch(`${BAR}/${path}`, {
     method,
     headers: { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: content === undefined ? undefined : JSON.stringify(content),
   });
-  const reply = await res.text();
-  if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${reply}`);
-  return reply;
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+  return res;
 }
 
 /** Sends the elements that changed; sending an unchanged one again would restart its scrolling.
- * One request at a time; the next tick catches up. */
+ * One request at a time: what comes up meanwhile is drawn as soon as it's back. */
 async function show(screen: Screen) {
-  if (drawing || stopped) return;
+  if (stopped) return;
+  if (drawing) {
+    redrawNeeded = true;
+    return;
+  }
   const next: typeof shown = {};
-  for (const element of [BACK, ...screen.elements]) next[element.id] = { sent: JSON.stringify(element), element };
+  for (const element of [BACK, ...screen.elements]) {
+    respell(element, shown[element.id] && shown[element.id].element);
+    next[element.id] = { sent: JSON.stringify(element), element };
+  }
   for (const id in shown) {
     if (next[id]) continue;
     const element = hide(shown[id].element);
     next[id] = { sent: JSON.stringify(element), element };
   }
-  const changed = Object.keys(next).filter((id) => !shown[id] || shown[id].sent !== next[id].sent);
-  if (changed.length === 0 && screen.led === shownLed) return;
+  let changed = Object.keys(next).filter((id) => !shown[id] || shown[id].sent !== next[id].sent);
+  if (changed.length === 0 && screen.led === shownLed) {
+    // Now and then all the same, to notice when something else takes the screen.
+    if (Date.now() - drawnAt < CHECK_MS) return;
+    changed = ["back"];
+  }
   drawing = true;
   try {
     await bar("POST", "display/draw", {
       application_name: APP,
-      priority: 50,
+      priority,
       elements: (changed.length > 0 ? changed : ["back"]).map((id) => next[id].element),
       led_notification_color: screen.led,
     });
     shown = next;
     shownLed = screen.led;
+    covered = false;
   } catch (err) {
-    report("draw", err);
+    covered = String(err).indexOf("HTTP 409") >= 0;
+    if (!covered) report("draw", err);
     // Unknown what got through, so send it all next time.
-    for (const id in shown) shown[id].sent = "";
+    shown = {};
   }
+  drawnAt = Date.now();
   drawing = false;
+  if (redrawNeeded) {
+    redrawNeeded = false;
+    redraw();
+  }
+}
+
+/** Unplugged, goes over whatever the companion left on the screen; plugged in, makes way for it. */
+async function checkPower() {
+  try {
+    const plugged = JSON.parse(await body(await bar("GET", "status/power"))).usb_voltage > 1000;
+    const next = plugged ? 50 : 70;
+    if (next === priority || stopped) return;
+    // The bar takes a lower priority only from an app that isn't on the screen.
+    if (next < priority && !covered) await bar("DELETE", "display/draw", { application_name: APP });
+    priority = next;
+    shown = {};
+    redraw();
+  } catch (err) {
+    report("power", err);
+  }
 }
 
 async function play(file: string) {
-  if (!sound) return;
+  if (!sound || covered) return;
   try {
     await bar("POST", "audio/play", { application_name: APP, path: `sounds/${file}` });
   } catch (err) {
@@ -133,7 +182,8 @@ function apply(next: State) {
     celebrateUntil = now + CELEBRATE_MS;
     play("done.snd");
   }
-  if (next.mode === "celebrating" || next.due === 0) snoozes = 0;
+  // Used up snoozes come back with the next reminder, not only once a session is done.
+  if (next.mode === "celebrating" || next.due === 0 || (next.mode === "ambient" && !next.snoozed)) snoozes = 0;
   // Stay on the word being shown when the list moves under it.
   const word = before && before.words[wordIndex];
   let at = -1;
@@ -141,28 +191,28 @@ function apply(next: State) {
     if (word && at < 0 && w.spelling === word.spelling && w.reading === word.reading) at = i;
   });
   wordIndex = at >= 0 ? at : next.words.length > 0 ? wordIndex % next.words.length : 0;
+  if (before && (before.mode !== next.mode || before.done !== next.done || before.due !== next.due)) livelyUntil = now + LIVELY_MS;
   state = next;
   connected = true;
   problem = null;
 }
 
-async function ask(method: string, path: string, body?: unknown) {
+async function ask(method: string, path: string, content?: unknown) {
   if (polling || stopped) return;
   polling = true;
   try {
     const res = await fetch(`${server}/api/v1/busybar/${path}`, {
       method,
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: content === undefined ? undefined : JSON.stringify(content),
     });
-    const reply = await res.text();
     if (res.status === 401) {
       state = null;
       connected = true;
       problem = "This token no longer works. Make a new one in Vocab Dash, Settings, BUSY Bar";
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    apply(parseState(JSON.parse(reply), Date.now()));
+    apply(parseState(JSON.parse(await body(res)), Date.now()));
     failures = 0;
   } catch (err) {
     failures++;
@@ -170,76 +220,22 @@ async function ask(method: string, path: string, body?: unknown) {
     // Keep the last state up through a short outage; its countdown is still right.
     if (!connected || (state && failures >= 10)) problem = "Can't reach Vocab Dash. Trying again";
   }
-  const wait = listening ? POLL_LISTENING_MS : state && state.mode === "nudging" ? POLL_NUDGING_MS : POLL_MS;
+  const lively = (state && state.mode === "nudging") || Date.now() < livelyUntil;
+  const wait = failures > 0 ? POLL_MS : lively && !covered ? POLL_LIVELY_MS : POLL_MS;
   nextPoll = Date.now() + Math.min(300_000, wait * Math.pow(2, Math.min(failures, 4)));
-  if (changed && failures === 0) nextPoll = 0;
-  changed = false;
   polling = false;
   if (snoozeWaiting) {
     snoozeWaiting = false;
     sendSnooze();
+  } else if (wait === POLL_LIVELY_MS) {
+    // Not at the next tick, which may be most of a second away.
+    setTimeout(poll, POLL_LIVELY_MS);
   }
 }
 
-/** Asks for the state at once, or again as soon as the request that is out returns. */
-function refresh() {
-  if (polling) changed = true;
-  else ask("GET", "state").then(redraw);
-}
-
-/** An event from the server. Ones about reviews carry the count, so it shows at once. */
-function hear(text: string) {
-  const line = text.split("\n").filter((l) => l.slice(0, 5) === "data:")[0];
-  if (!line) return;
-  const event = JSON.parse(line.slice(5));
-  if (!state || !event.server_time) return refresh();
-  apply(parseState(event, Date.now(), state.words));
-  redraw();
-  // Settings may have changed the words, which only the state has.
-  if (event.kind !== "review" && event.kind !== "connected") refresh();
-}
-
-/** Holds the server's event stream open. */
-async function listenToServer() {
-  nextListen = Infinity;
-  let heard = 0;
-  let refused = false;
-  try {
-    const res = await fetch(`${server}/api/v1/busybar/events?stream=${STREAM}`, { headers: { Authorization: `Bearer ${token}` } });
-    if (!res.ok || !res.body) {
-      refused = true;
-      throw new Error(`HTTP ${res.status}`);
-    }
-    // Nothing here ends a stream once it is being read, so the server is asked to.
-    if (stopped) return void res.body.cancel();
-    streaming = true;
-    const reader = res.body.getReader();
-    let text = "";
-    while (!stopped) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-      for (let i = 0; i < value.length; i++) text += String.fromCharCode(value[i]);
-      const parts = text.split("\n\n");
-      text = parts.pop() || "";
-      for (const part of parts) {
-        if (part.charAt(0) !== ":") hear(part);
-        else if (++heard === 1) {
-          // Keep-alives come often enough for the bar.
-          listening = true;
-          listenFailures = 0;
-        }
-      }
-    }
-  } catch (err) {
-    report("events", err);
-  }
-  streaming = false;
-  if (stopped) return;
-  if (listening) nextPoll = 0;
-  listening = false;
-  // Open but quiet is a server that sends keep-alives too rarely: polling does instead.
-  const quiet = heard === 0 && !refused && failures === 0 && ++listenFailures >= 3;
-  nextListen = Date.now() + (quiet || refused ? NO_STREAM_MS : 2_000 * Math.pow(2, Math.min(listenFailures, 5)));
+/** Asks for the state when it's time to, and shows it as soon as it's here. */
+function poll() {
+  if (Date.now() >= nextPoll) ask("GET", "state").then(redraw);
 }
 
 /** Whether the reminder is flashing: nothing reviewed yet, or a session left half done. */
@@ -254,6 +250,7 @@ function alarm(s: State, now: number): { since: number; stalled: boolean } | nul
 function screen(s: State, now: number): Screen {
   if (!s.enabled) return { elements: [], led: "#000000FF" };
   const ringing = alarm(s, now);
+  if (notice && now < notice.until) return snoozeScreen(notice.count);
   if (ringing) return ringing.stalled ? finishScreen(s, bright) : reviewScreen(s, bright);
   if (s.mode === "nudging" && now - progressAt < STALL_GIVE_UP_MS) return progressScreen(s);
   if (now < celebrateUntil) return doneScreen(s);
@@ -267,6 +264,8 @@ function screen(s: State, now: number): Screen {
 }
 
 function redraw() {
+  // Asked again only every few seconds while something else has the screen.
+  if (covered && Date.now() - drawnAt < CHECK_MS) return;
   if (problem) show(messageScreen(problem));
   else if (state) show(screen(state, Date.now()));
 }
@@ -280,8 +279,7 @@ function tick() {
     dueAsked = s.nextAt;
     nextPoll = 0;
   }
-  if (now >= nextPoll) ask("GET", "state");
-  if (now >= nextListen && connected && !problem) listenToServer();
+  poll();
 
   if (s && s.enabled && !problem) {
     const ringing = alarm(s, now);
@@ -298,6 +296,10 @@ function tick() {
     }
   }
   redraw();
+  if (now >= nextPower) {
+    nextPower = now + CHECK_MS;
+    checkPower();
+  }
 }
 
 function step(by: number) {
@@ -318,23 +320,37 @@ function cycleView() {
 }
 
 function snooze() {
-  if (snoozes >= MAX_SNOOZES) return play("upset0.snd");
-  if (snoozeWaiting) return;
+  if (!state || snoozeWaiting) return;
+  const now = Date.now();
+  notice = { count: snoozes + 1, until: now + NOTICE_MS };
+  setTimeout(redraw, NOTICE_MS + 20);
+  if (snoozes >= MAX_SNOOZES) {
+    redraw();
+    return play("upset0.snd");
+  }
+  snoozes++;
+  // It stops at once; the server, a second or two away, is told meanwhile. Whatever it said before
+  // now is out of date.
+  const at = now + state.offset;
+  state = { ...state, mode: "ambient", nextAt: at + SNOOZE_MINS * 60_000, span: SNOOZE_MINS * 60, snoozed: true, at };
+  redraw();
   if (polling) snoozeWaiting = true;
   else sendSnooze();
 }
 
 function sendSnooze() {
-  // The reply being waited for may have ended the reminder.
-  if (stopped || !state || state.mode !== "nudging") return;
-  snoozes++;
-  ask("POST", "nudge/snooze", { minutes: SNOOZE_MINS }).then(redraw);
+  if (stopped) return;
+  ask("POST", "nudge/snooze", { minutes: SNOOZE_MINS }).then(() => {
+    // Not told: the reminder is still on, and the next reply brings it back.
+    if (failures > 0 && state) state = { ...state, at: 0 };
+    redraw();
+  });
 }
 
 /** The companion's controls; only Start differs, as there are no recordings to play. */
 function input(event: BusyInputEvent) {
   const s = state;
-  if (!s || problem) return;
+  if (!s || problem || covered) return;
   const { key, action } = event;
   const now = Date.now();
   if (now < celebrateUntil && (key === "encoder" || action === "short" || action === "long")) {
@@ -363,16 +379,11 @@ function input(event: BusyInputEvent) {
 /** Leaves the screen at once; the app itself ends when its last request does. */
 function quit() {
   bar("DELETE", "display/draw", { application_name: APP }).catch((err) => report("clear", err));
-  if (!streaming) return;
-  fetch(`${server}/api/v1/busybar/events/close?stream=${STREAM}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
-  }).catch((err) => report("close", err));
 }
 
 async function start() {
   try {
-    const { values } = JSON.parse(await bar("GET", `apps/settings?app_id=${APP}`));
+    const { values } = JSON.parse(await body(await bar("GET", `apps/settings?app_id=${APP}`)));
     token = String(values.token || "").trim();
     server = String(values.server || "https://vocabdash.com").trim().replace(/\/+$/, "");
     sound = values.sound !== false;
@@ -388,7 +399,7 @@ function main() {
   let timer: ReturnType<typeof setInterval> | undefined;
   start().then(() => {
     if (stopped) return;
-    if (token) nextPoll = nextListen = 0;
+    if (token) nextPoll = 0;
     wordSince = Date.now();
     tick();
     timer = setInterval(tick, FLASH_MS);

@@ -23,6 +23,7 @@ export interface State {
   words: Word[];
   rotateSecs: number;
   enabled: boolean;
+  snoozed: boolean;
   nextWordButton: boolean;
   accent: Rgb;
   /** Server time minus the bar's clock, in ms. */
@@ -103,6 +104,7 @@ export function parseState(raw: any, now: number, words: Word[] = []): State {
     })),
     rotateSecs: Math.max(5, num(config.rotate_secs, 30)),
     enabled: config.enabled !== false,
+    snoozed: !!nudge.snoozed_until,
     nextWordButton: config.button_action === "next_word",
     accent: ACCENTS[config.language] || ACCENTS.ja,
     offset: serverTime === null ? 0 : serverTime - now,
@@ -152,9 +154,10 @@ function box(id: string, x: number, y: number, width: number, height: number, co
   };
 }
 
+/** A still from an animation file: played once, so it is read once. */
 function picture(id: string, file: string, section: string, x: number, y: number, z: number): Element {
   return {
-    id, type: "animation", path: `animations/${file}.anim`, section, loop: true,
+    id, type: "animation", path: `animations/${file}.anim`, section, loop: false,
     x, y, z_index: z, align: "top_left",
   };
 }
@@ -166,7 +169,19 @@ function text(id: string, value: string, font: string, color: string, x: number,
 
 const scrolling = (id: string, value: string, color: string, y = 8): Element => ({
   ...text(id, value, "global", color, 3, y, "mid_left"), width: 66, scroll_rate: 780,
+  // Time to read the start, each time round.
+  scroll_start_delay: 2000, scroll_repeat_delay: 2000,
 });
+
+/** The bar starts a picture again only when its file changes. For another picture of the same file,
+ * the path is spelled another way. */
+export function respell(element: Element, shown: Element | undefined) {
+  if (element.type !== "animation" || !shown || shown.type !== "animation") return;
+  const before = String(shown.path);
+  const doubled = before.indexOf("//") >= 0;
+  if (before.replace("//", "/") !== element.path) return;
+  if ((shown.section === element.section) === doubled) element.path = String(element.path).replace("/", "//");
+}
 
 /** Off the screen: taking an element away and drawing the rest are two requests, and would blink. */
 export function hide(element: Element): Element {
@@ -223,6 +238,8 @@ function squareWord(value: string, view: View, letters: Letters): Element[] | nu
   const sizes = voiced ? [14, 13] : [15, 13];
   const fit = voiced ? 66 : 68;
   let size = 0;
+  // Kanji are drawn in the white of words alone.
+  if (style === "k" && view !== "word") return null;
   for (const s of sizes) if (size === 0 && n * s <= fit - 1) size = s;
   if (n === 0 || size === 0) return null;
   const start = 2 + (fit - n * size) / 2;
@@ -441,6 +458,12 @@ export function progressScreen(state: State): Screen {
 export function doneScreen(state: State): Screen {
   const all = { ...state, done: state.target };
   return { elements: banner(all, "done", `DONE ${state.target}/${state.target}`, EMERALD, BLACK), led: EMERALD };
+}
+
+/** What a hold did: which snooze it was, or that there are no more. */
+export function snoozeScreen(count: number): Screen {
+  const section = count > MAX_SNOOZES ? 3 : count - 1;
+  return { elements: [picture("banner", "notice", String(section), 0, 0, 1)], led: BLACK };
 }
 
 /** For setup and trouble, which the companion says in its log instead. */
