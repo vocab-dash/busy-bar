@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 
 use crate::alarm::{self, Mood, Sound, phrase};
-use crate::audio::ogg_opus_to_wav;
+use crate::audio::ogg_opus_to_snd;
 use crate::busybar::{APP_NAME, BAR_APP, BusybarClient, InputEvent, frame, rect, scrolling_text};
 use crate::model::{BusybarButtonAction, BusybarMode, BusybarState, BusybarWord};
 use crate::render::{FrontView, LedRenderer, WickPixels, has_square_letters, xpm};
@@ -46,7 +46,6 @@ const RGB_EMERALD: [u8; 3] = [16, 185, 129];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
-    pub audio_rate: u32,
     pub show_countdown: bool,
     pub nudge_sound: bool,
     pub blank_outside_active_hours: bool,
@@ -80,7 +79,7 @@ pub struct Engine {
     celebration_started: Option<Instant>,
     celebration_dismissed: bool,
     due_fetched_for: Option<DateTime<Utc>>,
-    wav_cache: HashMap<String, Vec<u8>>,
+    clips: HashMap<String, Vec<u8>>,
     /// A word on the screen for a moment, such as what a snooze did.
     notice: Option<(String, Instant)>,
     /// When the display was last given up, and whether that was only the bar being unplugged.
@@ -125,7 +124,7 @@ impl Engine {
             celebration_started: None,
             celebration_dismissed: false,
             due_fetched_for: None,
-            wav_cache: HashMap::new(),
+            clips: HashMap::new(),
             notice: None,
             yielded_at: now,
             unplugged: false,
@@ -757,27 +756,25 @@ impl Engine {
             tracing::info!(vocab_id = word.vocab_id, spelling = %word.spelling, "word has no audio clip");
             return Ok(());
         };
-        let rate = self.opts.audio_rate;
-        let name = format!("word-{}-{rate}.wav", word.vocab_id);
-        let wav = if let Some(cached) = self.wav_cache.get(&name) {
+        let name = format!("word-{}.snd", word.vocab_id);
+        let snd = if let Some(cached) = self.clips.get(&name) {
             cached.clone()
         } else {
             let ogg = self.server.fetch_bytes(&path).await?;
-            let decoded =
-                tokio::task::spawn_blocking(move || ogg_opus_to_wav(&ogg, rate)).await??;
-            if self.wav_cache.len() >= 128 {
-                self.wav_cache.clear();
+            let decoded = tokio::task::spawn_blocking(move || ogg_opus_to_snd(&ogg)).await??;
+            if self.clips.len() >= 128 {
+                self.clips.clear();
             }
-            self.wav_cache.insert(name.clone(), decoded.clone());
+            self.clips.insert(name.clone(), decoded.clone());
             decoded
         };
-        tracing::info!(asset = %name, bytes = wav.len(), spelling = %word.spelling, "playing word audio");
-        self.bar.upload_asset(&name, &wav).await?;
+        tracing::info!(asset = %name, bytes = snd.len(), spelling = %word.spelling, "playing word audio");
+        self.bar.upload_asset(&name, &snd).await?;
         if let Err(first_err) = self.bar.play_audio(&name).await {
             tracing::warn!(asset = %name, err = %first_err, "audio play failed; re-uploading and retrying once");
             self.bar.invalidate_asset(&name);
             tokio::time::sleep(Duration::from_millis(60)).await;
-            self.bar.upload_asset(&name, &wav).await?;
+            self.bar.upload_asset(&name, &snd).await?;
             self.bar.play_audio(&name).await?;
         }
         Ok(())
@@ -785,13 +782,13 @@ impl Engine {
 
     async fn play_alarm(&mut self, sound: Sound) {
         let name = sound.name;
-        let Ok(wav) = sound.wav() else { return };
-        if self.bar.upload_asset(name, &wav).await.is_ok()
+        let snd = sound.padded();
+        if self.bar.upload_asset(name, &snd).await.is_ok()
             && self.bar.play_after(name).await.is_err()
         {
             self.bar.invalidate_asset(name);
             tokio::time::sleep(Duration::from_millis(60)).await;
-            if self.bar.upload_asset(name, &wav).await.is_ok() {
+            if self.bar.upload_asset(name, &snd).await.is_ok() {
                 let _ = self.bar.play_after(name).await;
             }
         }

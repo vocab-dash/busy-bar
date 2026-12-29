@@ -5,11 +5,10 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use anyhow::Result;
 use rand::seq::IndexedRandom;
 use rand::{Rng, RngExt};
 
-use crate::audio::{DEFAULT_SAMPLE_RATE, encode_mono_wav};
+use crate::audio::{SAMPLE_RATE, padded_snd};
 
 /// Raw 16-bit mono at 44.1 kHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +20,7 @@ pub struct Sound {
 macro_rules! sounds {
     ($($name:literal),*) => {
         &[$(Sound {
-            name: concat!("alarm-", $name, ".wav"),
+            name: concat!("alarm-", $name, ".snd"),
             snd: include_bytes!(concat!("../app/src/sounds/", $name, ".snd")),
         }),*]
     };
@@ -42,14 +41,14 @@ impl Sound {
     /// How long it takes. The bar ends one on a boundary of its buffer.
     pub fn length(self) -> Duration {
         let samples = self.snd.len() as f64 / 2.0;
-        Duration::from_secs_f64(samples / f64::from(DEFAULT_SAMPLE_RATE))
-            + Duration::from_millis(50)
+        Duration::from_secs_f64(samples / f64::from(SAMPLE_RATE)) + Duration::from_millis(50)
     }
 
-    pub fn wav(self) -> Result<Vec<u8>> {
+    /// What to send the bar.
+    pub fn padded(self) -> Vec<u8> {
         let bytes = self.snd.as_chunks().0.iter();
         let samples: Vec<i16> = bytes.map(|b| i16::from_le_bytes(*b)).collect();
-        encode_mono_wav(&samples, DEFAULT_SAMPLE_RATE)
+        padded_snd(&samples)
     }
 }
 
