@@ -16,6 +16,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 pub const APP_NAME: &str = "vocab-dash";
 /// Above the 50 the app on the bar itself (`app/`) draws at, so the companion takes its place.
 pub const DRAW_PRIORITY: u8 = 60;
+/// How often the bar is asked whether it's still there, and how long it may say nothing.
+const WS_PING_EVERY: Duration = Duration::from_secs(3);
+const WS_SILENCE: Duration = Duration::from_secs(10);
 /// The app on the bar itself.
 pub const BAR_APP: &str = "com.vocabdash.bar";
 
@@ -339,7 +342,26 @@ async fn listen_ws(ws_url: &str, headers: &HeaderMap, tx: &mpsc::Sender<InputEve
     tracing::info!("connected to BUSY Bar WebSocket at {ws_url}");
     let _ = tx.send(InputEvent::Connected).await;
     let mut tracker = ButtonTracker;
-    while let Some(msg) = ws.next().await {
+    // A bar that restarts or loses power says nothing, and the connection would look open for good:
+    // no button would be heard again. So it's asked to answer.
+    let mut ping = tokio::time::interval(WS_PING_EVERY);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        let msg = tokio::select! {
+            msg = ws.next() => msg,
+            _ = ping.tick() => {
+                if heard.elapsed() > WS_SILENCE {
+                    bail!("the bar stopped answering");
+                }
+                tokio::time::timeout(WS_PING_EVERY, ws.send(Message::Ping(Vec::new().into())))
+                    .await
+                    .context("the bar stopped answering")??;
+                continue;
+            }
+        };
+        let Some(msg) = msg else { break };
+        heard = tokio::time::Instant::now();
         match msg? {
             Message::Binary(bytes) => {
                 let inputs = parse_state_protobuf_inputs(&bytes);
