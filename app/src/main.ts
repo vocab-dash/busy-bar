@@ -17,6 +17,14 @@ const POLL_LIVELY_MS = 250;
 /** Each request to the server keeps the bar busy, and the flashing uneven. */
 const POLL_ALARM_MS = 1_000;
 const LIVELY_MS = 120_000;
+/** While the server tells of changes itself (`hold`), only the words are asked for. */
+const POLL_WORDS_MS = 60_000;
+/** After a change, for the words to catch up with it. */
+const WORDS_AFTER_MS = 5_000;
+/** The bar drops a request that has no answer 5 seconds after it was made, connecting included. */
+const ANSWER_MS = 4_300;
+const HOLD_MIN_MS = 1_000;
+const HOLD_MAX_MS = 3_500;
 /** From a reply's headers until its body is surely in. See `body`. */
 const BODY_MS = 200;
 /** For the bar to read pictures just sent, off the screen. */
@@ -37,6 +45,17 @@ let nextPower = 0;
 let polling = false;
 /** Until when reviews are likely, so the server is asked often. */
 let livelyUntil = 0;
+/** Whether the server can hold a request until something changes; an older one answers 404. */
+let holds = true;
+/** Requests it is holding, when the last was made, and how many have failed in a row. */
+let held = 0;
+let heldAt = 0;
+let holdFailures = 0;
+let holdAfter = 0;
+/** Which state this has, in the server's words. */
+let tag = "";
+/** How long connecting takes, most of it spent on encryption. */
+let connecting = 1_800;
 /** Snooze pressed while a request was out; it goes next. */
 let snoozeWaiting = false;
 let dueAsked: number | null = null;
@@ -78,7 +97,8 @@ interface Scene { key: string; make: () => Screen }
 interface Stage extends Staged { id: string; key: string; led: string; bars: boolean; used: number; readAt: number }
 const emptyStage = (id: string): Stage =>
   ({ id, key: "", on: "", off: "", files: {}, led: "", bars: false, used: 0, readAt: 0 });
-/** For the word shown, three the wheel may bring, its other view, and a reminder's two flashes. */
+/** For the word shown, three the wheel may bring, its other view and the count a review brings; or a
+ * session's two flashes, the next count's two and a snooze. */
 const STAGES = ["a.", "b.", "c.", "d.", "e.", "f.", "g."];
 let stages = STAGES.map(emptyStage);
 let onScreen: Stage | null = null;
@@ -220,17 +240,18 @@ async function show(scene: Scene) {
 
 const noticeScene = (count: number): Scene => ({ key: `notice${count}`, make: () => snoozeScreen(count) });
 
-/** What the wheel would bring next, and a press; in a reminder, a hold. */
+/** What a review would bring, the wheel and a press; in a reminder, a hold. */
 function scenesAhead(): Scene[] {
   const s = state;
   if (!s || !s.enabled || problem || peeking) return [];
-  if (alarm(s, Date.now())) return [noticeScene(snoozes + 1)];
-  if (s.words.length === 0) return [];
+  if (alarm(s, Date.now())) return [...afterReview(s), noticeScene(snoozes + 1)];
+  if (s.mode === "nudging") return afterReview(s);
+  if (s.words.length === 0) return afterReview(s);
   if (!onScreen || onScreen.key !== wordScene(s, s.words[wordIndex], view).key) return [];
   const at = (by: number) => s.words[(wordIndex + by + 2 * s.words.length) % s.words.length];
   return [
     wordScene(s, at(turning), "word"), wordScene(s, at(2 * turning), "word"), wordScene(s, at(-turning), "word"),
-    wordScene(s, at(0), viewAfter(at(0), view)),
+    wordScene(s, at(0), viewAfter(at(0), view)), ...afterReview(s),
   ];
 }
 
@@ -311,9 +332,10 @@ function hush() {
   if (!covered) hushed = bar("DELETE", "audio/play").then(() => {}, () => {});
 }
 
-function apply(next: State) {
+/** Whether `next` is news, and not an older reply that arrives late. */
+function apply(next: State): boolean {
   const before = state;
-  if (before && next.at < before.at) return;
+  if (before && next.at < before.at) return false;
   const now = Date.now();
   if (next.mode !== "nudging" || (before && before.done !== next.done)) hush();
   if (next.mode === "nudging" && (!before || before.mode !== "nudging" || before.done !== next.done)) {
@@ -336,6 +358,69 @@ function apply(next: State) {
   state = next;
   connected = true;
   problem = null;
+  return true;
+}
+
+function refused() {
+  state = null;
+  connected = true;
+  problem = "This token no longer works. Make a new one in Vocab Dash, Settings, BUSY Bar";
+}
+
+const holding = () => holds && holdFailures < 3 && !covered;
+
+/**
+ * Has the server answer once something changes, so that a review shows at once: connecting, which
+ * takes the bar a second or two, is over by then. The answer is all in its headers, which are safe
+ * to wait for (see `body`).
+ */
+async function hold() {
+  const sent = Date.now();
+  held++;
+  heldAt = sent;
+  try {
+    const ms = Math.round(Math.min(HOLD_MAX_MS, Math.max(HOLD_MIN_MS, ANSWER_MS - connecting)));
+    const res = await fetch(`${server}/api/v1/busybar/wait?have=${tag}&hold=${ms}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 404) holds = false;
+    else if (res.status === 401) refused();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const now = Date.now();
+    const took = now - sent - Number(res.headers.get("x-busybar-held"));
+    // At once when it's slower, and little by little when it's faster.
+    connecting = took > connecting ? took : connecting + (took - connecting) / 4;
+    holdFailures = 0;
+    const news = res.headers.get("x-busybar-state");
+    if (news && state && !snoozeWaiting) {
+      const { done, due, mode } = state;
+      if (apply(parseState(JSON.parse(news), now, state.words))) {
+        tag = res.headers.get("x-busybar-tag") || "";
+        redraw();
+        if (state.mode !== "nudging" && (state.done !== done || state.due !== due || state.mode !== mode)) {
+          nextPoll = Math.min(nextPoll, now + WORDS_AFTER_MS);
+        }
+      }
+    }
+  } catch (err) {
+    holdFailures++;
+    holdAfter = Date.now() + (holdFailures < 3 ? 250 : POLL_MS * Math.min(holdFailures - 2, 30));
+    // The words are no longer all there is to ask for.
+    if (!holding()) nextPoll = Math.min(nextPoll, Date.now() + POLL_LIVELY_MS);
+    if (holds) report("wait", err);
+  }
+  held--;
+  keepHeld();
+}
+
+/** Keeps a request at the server; in a session two that take turns, so that one is always there
+ * while the other connects. */
+function keepHeld() {
+  const now = Date.now();
+  if (stopped || !holds || !state || covered || now < holdAfter) return;
+  const wanted = now < livelyUntil && !alarm(state, now) ? 2 : 1;
+  if (held >= wanted) return;
+  const turn = held === 0 ? 0 : heldAt + ANSWER_MS / 2 - now;
+  if (turn > 0) setTimeout(keepHeld, turn);
+  else hold();
 }
 
 async function ask(method: string, path: string, content?: unknown) {
@@ -347,11 +432,7 @@ async function ask(method: string, path: string, content?: unknown) {
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: content === undefined ? undefined : JSON.stringify(content),
     });
-    if (res.status === 401) {
-      state = null;
-      connected = true;
-      problem = "This token no longer works. Make a new one in Vocab Dash, Settings, BUSY Bar";
-    }
+    if (res.status === 401) refused();
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const next = parseState(JSON.parse(await body(res)), Date.now());
     // Snoozed meanwhile, which the server is about to hear: its reminder is over here already.
@@ -364,7 +445,7 @@ async function ask(method: string, path: string, content?: unknown) {
     if (!connected || (state && failures >= 10)) problem = "Can't reach Vocab Dash. Trying again";
   }
   const lively = (state && state.mode === "nudging") || Date.now() < livelyUntil;
-  const wait = failures > 0 ? POLL_MS : !lively || covered ? POLL_MS : state && alarm(state, Date.now()) ? POLL_ALARM_MS : POLL_LIVELY_MS;
+  const wait = failures > 0 ? POLL_MS : holding() ? POLL_WORDS_MS : !lively || covered ? POLL_MS : state && alarm(state, Date.now()) ? POLL_ALARM_MS : POLL_LIVELY_MS;
   nextPoll = Date.now() + Math.min(300_000, wait * Math.pow(2, Math.min(failures, 4)));
   polling = false;
   if (snoozeWaiting) {
@@ -395,6 +476,19 @@ const wordScene = (s: State, word: Word, v: View): Scene => ({
   make: () => wordScreen(s, word, v, letters),
 });
 
+const progressScene = (s: State, lit: boolean): Scene =>
+  ({ key: `at${s.done}/${s.target}|${lit}|${s.accent.join()}`, make: () => progressScreen(s, lit) });
+
+const doneScene = (s: State): Scene => ({ key: `done${s.target}`, make: () => doneScreen(s) });
+
+/** What the next review brings. */
+function afterReview(s: State): Scene[] {
+  const next = { ...s, done: s.done + 1 };
+  if (next.done >= s.target) return [doneScene(s)];
+  // Outside a session the light is on when one starts.
+  return s.mode === "nudging" ? [progressScene(next, true), progressScene(next, false)] : [progressScene(next, true)];
+}
+
 function scene(s: State, now: number): Scene {
   if (!s.enabled) return { key: "off", make: () => ({ elements: [], led: "#000000FF" }) };
   const ringing = alarm(s, now);
@@ -404,9 +498,9 @@ function scene(s: State, now: number): Scene {
     return ringing.stalled ? { key: `finish${at}`, make: () => finishScreen(s, bright) } : { key: `review${at}`, make: () => reviewScreen(s, bright) };
   }
   if (s.mode === "nudging" && now - progressAt < STALL_GIVE_UP_MS) {
-    return { key: `at${at}|${s.accent.join()}`, make: () => progressScreen(s, bright) };
+    return progressScene(s, bright);
   }
-  if (now < celebrateUntil) return { key: `done${s.target}`, make: () => doneScreen(s) };
+  if (now < celebrateUntil) return doneScene(s);
   if (peeking) {
     const countdown = countdownScreen(s, now);
     if (countdown) return { key: `count${remaining(s, now)}`, make: () => countdown };
@@ -460,6 +554,7 @@ function tick() {
     nextPoll = 0;
   }
   poll();
+  keepHeld();
 
   if (s && s.enabled && !problem) {
     if (!flashing) flash();
@@ -521,7 +616,10 @@ function sendSnooze() {
   if (stopped) return;
   ask("POST", "nudge/snooze", { minutes: SNOOZE_MINS }).then(() => {
     // Not told: the reminder is still on, and the next reply brings it back.
-    if (failures > 0 && state) state = { ...state, at: 0 };
+    if (failures > 0 && state) {
+      state = { ...state, at: 0 };
+      tag = "";
+    }
     redraw();
   });
 }
