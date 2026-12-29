@@ -7,7 +7,6 @@ use clap::Parser;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-use vocab_dash_busybar::audio::{DEFAULT_SAMPLE_RATE, resolve_sample_rate};
 use vocab_dash_busybar::busybar::{BusybarClient, InputEvent, Transport};
 use vocab_dash_busybar::engine::{Engine, Options};
 use vocab_dash_busybar::presence::spawn_presence_server;
@@ -39,9 +38,9 @@ struct Cli {
     /// Fallback polling interval in seconds (SSE delivers `<1s` updates).
     #[arg(long, env = "BUSYBAR_POLL_SECS", default_value_t = 30)]
     poll_secs: u64,
-    /// Pronunciation WAV sample rate (`16000`, `22050`, or `44100` Hz).
-    #[arg(long, env = "BUSYBAR_AUDIO_RATE", default_value_t = DEFAULT_SAMPLE_RATE)]
-    audio_rate: u32,
+    /// Does nothing: the bar plays only 44.1 kHz. Still taken so older setups start.
+    #[arg(long = "audio-rate", hide = true)]
+    _audio_rate: Option<u32>,
     /// Hide the ambient right-edge next-nudge countdown wick.
     #[arg(long, env = "BUSYBAR_NO_COUNTDOWN")]
     no_countdown: bool,
@@ -72,13 +71,12 @@ async fn main() -> Result<()> {
         .busybar_url
         .unwrap_or_else(|| cli.transport.default_url().into());
     let opts = Options {
-        audio_rate: resolve_sample_rate(cli.audio_rate),
         show_countdown: !cli.no_countdown,
         nudge_sound: !cli.no_nudge_sound,
         blank_outside_active_hours: cli.blank_outside_active_hours,
     };
 
-    tracing::info!(server = %cli.server, transport = ?cli.transport, busybar = %bar_url, audio_rate = opts.audio_rate, "starting vocab-dash-busybar");
+    tracing::info!(server = %cli.server, transport = ?cli.transport, busybar = %bar_url, "starting vocab-dash-busybar");
 
     let server = VocabDashClient::new(&cli.server, &cli.token)?;
     let bar = BusybarClient::new(&bar_url, cli.transport, cli.busybar_token)?;

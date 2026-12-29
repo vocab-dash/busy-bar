@@ -1,27 +1,17 @@
-//! Ogg Opus → mono 16-bit PCM WAV decoder (`ogg` + `libopus` + `hound`) targeting the BUSY Bar's
-//! native 44.1 kHz mono speaker DAC.
+//! Ogg Opus → the one thing the BUSY Bar plays: raw mono 16-bit samples at 44.1 kHz (`.snd`). It
+//! reads no headers, and would play a WAV's as a tick of noise.
 
+use std::f64::consts::PI;
 use std::io::Cursor;
 
 use anyhow::{Result, bail};
-use hound::{SampleFormat, WavSpec, WavWriter};
 use ogg::PacketReader;
 
 const OPUS_RATE: u32 = 48_000;
-pub const DEFAULT_SAMPLE_RATE: u32 = 44_100;
+pub const SAMPLE_RATE: u32 = 44_100;
 
-/// Snaps any requested rate to `16000`, `22050`, or `44100` Hz (default `44100` Hz).
-pub fn resolve_sample_rate(rate: u32) -> u32 {
-    match rate {
-        0..=19_025 => 16_000,
-        19_026..=33_075 => 22_050,
-        _ => 44_100,
-    }
-}
-
-/// Decodes an Ogg Opus clip via `libopus` and resamples cleanly to mono 16-bit PCM `.wav`.
-pub fn ogg_opus_to_wav(ogg_bytes: &[u8], requested_rate: u32) -> Result<Vec<u8>> {
-    let rate = resolve_sample_rate(requested_rate);
+/// Decodes an Ogg Opus clip via `libopus` and resamples it to what the bar plays.
+pub fn ogg_opus_to_snd(ogg_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut reader = PacketReader::new(Cursor::new(ogg_bytes));
 
     let head = reader
@@ -80,74 +70,97 @@ pub fn ogg_opus_to_wav(ogg_bytes: &[u8], requested_rate: u32) -> Result<Vec<u8>>
         pcm_48k.drain(..pre_skip);
     }
 
-    let samples = resample_48k_to_i16(&pcm_48k, rate);
-    encode_mono_wav(&samples, rate)
+    Ok(padded_snd(&resample_to_44k1(&pcm_48k)))
 }
 
-pub(crate) fn encode_mono_wav(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
-    // Brief lead/tail silence lets the Class-D amp wake cleanly and prevents cutting off short clips.
-    let lead_pad = (rate as usize * 20) / 1000;
-    let tail_pad = (rate as usize * 80) / 1000;
-    let spec = WavSpec {
-        channels: 1,
-        sample_rate: rate,
-        bits_per_sample: 16,
-        sample_format: SampleFormat::Int,
-    };
-    let mut wav = Vec::with_capacity(44 + (lead_pad + samples.len() + tail_pad) * 2);
-    {
-        let mut writer = WavWriter::new(Cursor::new(&mut wav), spec)?;
-        for _ in 0..lead_pad {
-            writer.write_sample(0i16)?;
-        }
-        for &s in samples {
-            writer.write_sample(s)?;
-        }
-        for _ in 0..tail_pad {
-            writer.write_sample(0i16)?;
-        }
-        writer.finalize()?;
-    }
-    Ok(wav)
+/// `samples` as the bar reads them, between brief silences that let its amplifier wake and keep it
+/// from cutting off short clips.
+pub(crate) fn padded_snd(samples: &[i16]) -> Vec<u8> {
+    let silence = |ms: usize| std::iter::repeat_n(0, SAMPLE_RATE as usize * ms / 1000);
+    let all = silence(20)
+        .chain(samples.iter().copied())
+        .chain(silence(80));
+    all.flat_map(i16::to_le_bytes).collect()
 }
 
-fn resample_48k_to_i16(pcm_48k: &[f32], target_rate: u32) -> Vec<i16> {
-    if pcm_48k.is_empty() {
-        return Vec::new();
-    }
-    let to_i16 = |s: f32| -> i16 {
-        (s.clamp(-1.0, 1.0) * f32::from(i16::MAX))
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-    };
-    let step = f64::from(OPUS_RATE) / f64::from(target_rate);
-    let out_len = ((pcm_48k.len() as f64) / step).floor() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = (i as f64) * step;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let s0 = pcm_48k[idx];
-        let s1 = pcm_48k.get(idx + 1).copied().unwrap_or(s0);
-        out.push(to_i16(s0 + (s1 - s0) * frac));
-    }
-    out
+/// 44.1 kHz is 147 samples for every 160 of Opus's 48 kHz.
+const UP: usize = 147;
+const DOWN: usize = 160;
+/// Samples each side that make up one of the result.
+const REACH: usize = 48;
+/// Where the filter is halfway down, as a part of 48 kHz: 20.9 kHz, gone by the 22.05 that 44.1 kHz
+/// can hold. Anything above would come back as a tone that isn't in the recording.
+const CUTOFF: f64 = 20_900.0 / 48_000.0;
+
+/// Windowed-sinc resampling. Drawing straight lines between samples instead dulls the consonants and
+/// adds noise to them.
+fn resample_to_44k1(pcm: &[f32]) -> Vec<i16> {
+    let filters: Vec<[f32; 2 * REACH]> = (0..UP).map(filter).collect();
+    (0..pcm.len() * UP / DOWN)
+        .map(|i| {
+            let (at, phase) = (i * DOWN / UP, i * DOWN % UP);
+            let sum: f32 = filters[phase]
+                .iter()
+                .enumerate()
+                .filter_map(|(k, weight)| Some(pcm.get((at + k + 1).checked_sub(REACH)?)? * weight))
+                .sum();
+            (sum * f32::from(i16::MAX)).round() as i16
+        })
+        .collect()
+}
+
+/// The weights of the samples around one that falls `phase / UP` of the way to the next.
+fn filter(phase: usize) -> [f32; 2 * REACH] {
+    let weights: [f64; 2 * REACH] = std::array::from_fn(|k| {
+        let x = k as f64 + 1.0 - REACH as f64 - phase as f64 / UP as f64;
+        let sinc = if x == 0.0 {
+            2.0 * CUTOFF
+        } else {
+            (2.0 * PI * CUTOFF * x).sin() / (PI * x)
+        };
+        // Blackman.
+        let t = PI * x / REACH as f64;
+        sinc * (0.42 + 0.5 * t.cos() + 0.08 * (2.0 * t).cos())
+    });
+    let sum: f64 = weights.iter().sum();
+    weights.map(|w| (w / sum) as f32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn tone(freq: f64, rate: u32, len: usize) -> Vec<f32> {
+        let step = 2.0 * PI * freq / f64::from(rate);
+        (0..len)
+            .map(|i| (0.5 * (step * i as f64).sin()) as f32)
+            .collect()
+    }
+
     #[test]
-    fn snaps_to_supported_rates() {
-        assert_eq!(resolve_sample_rate(16_000), 16_000);
-        assert_eq!(resolve_sample_rate(22_050), 22_050);
-        assert_eq!(resolve_sample_rate(44_100), 44_100);
+    fn resampling_keeps_every_pitch_and_adds_nothing() {
+        // How far what comes out is from the same tone made at 44.1 kHz, in decibels.
+        let error = |freq| {
+            let got = resample_to_44k1(&tone(freq, OPUS_RATE, 48_000));
+            let want = tone(freq, SAMPLE_RATE, 44_100);
+            let off: f64 = (1_000..43_000)
+                .map(|i| (f64::from(got[i]) / 32_767.0 - f64::from(want[i])).powi(2))
+                .sum();
+            10.0 * (off / 42_000.0 / 0.125).log10()
+        };
+        for freq in [
+            100.0, 1_000.0, 4_000.0, 8_000.0, 12_000.0, 16_000.0, 19_000.0,
+        ] {
+            assert!(error(freq) < -70.0, "{freq} Hz: {:.0} dB", error(freq));
+        }
+        // Above what 44.1 kHz holds, silence.
+        let gone = resample_to_44k1(&tone(23_000.0, OPUS_RATE, 48_000));
+        assert!(gone[1_000..43_000].iter().all(|s| s.abs() < 20));
     }
 
     #[test]
     fn rejects_non_ogg_input() {
-        assert!(ogg_opus_to_wav(b"not-ogg", 44_100).is_err());
+        assert!(ogg_opus_to_snd(b"not-ogg").is_err());
     }
 
     #[test]
@@ -196,10 +209,9 @@ mod tests {
                 .map(|b| i16::from_le_bytes(*b))
                 .collect();
 
-            let wav = ogg_opus_to_wav(&out.stdout, 44_100).expect("valid 44.1 kHz WAV");
-            let mut reader = hound::WavReader::new(Cursor::new(&wav)).expect("readable WAV");
-            assert_eq!(reader.spec().sample_rate, 44_100);
-            let got_all: Vec<i16> = reader.samples::<i16>().filter_map(Result::ok).collect();
+            let snd = ogg_opus_to_snd(&out.stdout).expect("a clip the bar plays");
+            let samples = snd.as_chunks::<2>().0;
+            let got_all: Vec<i16> = samples.iter().map(|b| i16::from_le_bytes(*b)).collect();
             let lead = (44_100usize * 20) / 1000;
             let got = &got_all[lead..];
             let n = got.len().min(ref_samples.len());
